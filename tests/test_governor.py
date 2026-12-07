@@ -848,6 +848,27 @@ class TestCliAndInstaller(GovernorTestBase):
         settings_path.write_text(json.dumps(merged), encoding="utf-8")
         self.assertTrue(self.cli.has_governor_hooks_installed(settings_path))
 
+    def test_shell_completions_stay_in_sync_with_all_subcommands_and_profiles(self) -> None:
+        parser = self.cli.build_parser()
+        zsh_out = self.cli.generate_zsh_completion(parser, self.config)
+        bash_out = self.cli.generate_bash_completion(parser, self.config)
+
+        expected_cmds = (
+            "launch", "report", "checkpoint", "plugins", "install",
+            "uninstall", "plans", "update", "completion", "init-repo",
+        )
+        for cmd_name in expected_cmds:
+            self.assertIn(cmd_name, zsh_out)
+            self.assertIn(cmd_name, bash_out)
+
+        for profile_name in self.config["profiles"]:
+            self.assertIn(profile_name, zsh_out)
+            self.assertIn(profile_name, bash_out)
+
+        comp_dir = self.cli.refresh_cached_completions(self.config)
+        self.assertTrue((comp_dir / "cc-gov.zsh").exists())
+        self.assertTrue((comp_dir / "cc-gov.bash").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

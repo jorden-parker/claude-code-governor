@@ -89,6 +89,30 @@ else
   echo "==> PATH entry already present in $RC_FILE"
 fi
 
+# Generate & wire shell autocompletions (automatically refreshed on `cc-gov update`)
+COMP_DIR="${CC_GOV_CACHE_DIR:-$HOME/.cache/claude-code-governor}/completions"
+mkdir -p "$COMP_DIR"
+"$INSTALL_DIR/bin/cc-gov" completion zsh > "$COMP_DIR/cc-gov.zsh"
+"$INSTALL_DIR/bin/cc-gov" completion bash > "$COMP_DIR/cc-gov.bash"
+
+if [[ "$SHELL_NAME" == "zsh" ]]; then
+  COMP_FILE="$COMP_DIR/cc-gov.zsh"
+  COMP_LINE="[[ -f \"$COMP_FILE\" ]] && source \"$COMP_FILE\""
+elif [[ "$SHELL_NAME" == "bash" ]]; then
+  COMP_FILE="$COMP_DIR/cc-gov.bash"
+  COMP_LINE="[[ -f \"$COMP_FILE\" ]] && source \"$COMP_FILE\""
+else
+  COMP_FILE=""
+  COMP_LINE=""
+fi
+
+if [[ -n "$COMP_LINE" ]] && ! grep -Fq "cc-gov." "$RC_FILE"; then
+  {
+    echo "$COMP_LINE"
+  } >> "$RC_FILE"
+  echo "==> Installed $SHELL_NAME autocompletion into $RC_FILE"
+fi
+
 if [[ "$INSTALL_HOOKS" -eq 1 ]]; then
   ARGS=(install)
   if [[ -n "$APPLY_PROFILE" ]]; then

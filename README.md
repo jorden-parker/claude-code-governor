@@ -87,8 +87,11 @@ cc-gov report --days 7
 # List plugins and subscribed hooks
 cc-gov plugins
 
-# Update claude-code-governor from anywhere (pulls latest + refreshes hooks/overlay)
+# Update claude-code-governor from anywhere (pulls latest + refreshes hooks/overlay/completions)
 cc-gov update
+
+# Print shell autocompletion script manually (auto-installed by install.sh)
+cc-gov completion zsh   # or bash
 
 # Bypass all hooks for one session if needed
 CC_GOV_BYPASS=1 cc-gov launch
