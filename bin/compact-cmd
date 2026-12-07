@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""
+compact-cmd: Run a shell command and emit token-efficient, compressed output.
+
+Preserves exit codes, saves full raw output to a temp log file on truncation,
+and logs exact bytes saved into claude-code-governor's SQLite store.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from core.state import StateStore  # noqa: E402
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
+BLANK_RUN_RE = re.compile(r"\n{3,}")
+
+TEST_PASS_LINE_RE = re.compile(
+    r"^\s*(PASS|ok|✓|✔|\.\s*$|test\s+\S+\s+\.\.\.\s+ok|--- PASS:)",
+    re.IGNORECASE,
+)
+TEST_IMPORTANT_RE = re.compile(
+    r"(FAIL|ERROR|AssertionError|Traceback|Exception|panic:|expected|received|^\s*E\s+|short test summary|===+)",
+    re.IGNORECASE,
+)
+
+
+def strip_ansi(text: str) -> str:
+    text = ANSI_RE.sub("", text)
+    return BLANK_RUN_RE.sub("\n\n", text)
+
+
+def compress_test_output(lines: list[str], max_lines: int) -> tuple[list[str], int]:
+    if len(lines) <= max_lines:
+        return lines, 0
+
+    kept: list[str] = []
+    omitted = 0
+    in_failure_block = False
+
+    for i, line in enumerate(lines):
+        if i >= len(lines) - 25:
+            kept.append(line)
+            continue
+        if TEST_IMPORTANT_RE.search(line):
+            in_failure_block = True
+            kept.append(line)
+        elif TEST_PASS_LINE_RE.match(line):
+            in_failure_block = False
+            omitted += 1
+        elif in_failure_block:
+            kept.append(line)
+        else:
+            omitted += 1
+
+    if len(kept) <= max_lines:
+        return kept, omitted
+
+    head = max_lines // 3
+    tail = max_lines - head
+    extra = len(kept) - max_lines
+    return kept[:head] + [f"... [{extra} middle lines omitted] ..."] + kept[-tail:], omitted + extra
+
+
+def compress_generic(lines: list[str], max_lines: int) -> tuple[list[str], int]:
+    if len(lines) <= max_lines:
+        return lines, 0
+    head = max_lines // 3
+    tail = max_lines - head
+    omitted = len(lines) - max_lines
+    return lines[:head] + [f"... [{omitted} lines omitted] ..."] + lines[-tail:], omitted
+
+
+def detect_mode(cmd: str) -> str:
+    lowered = cmd.lower().strip()
+    if any(
+        tok in lowered
+        for tok in ("pytest", "jest", "vitest", "npm test", "cargo test", "go test", "playwright", "gradle test", "mvn test")
+    ):
+        return "test"
+    return "generic"
+
+
+def save_full_log(raw: str, cmd: str, log_dir: str) -> str:
+    Path(log_dir).mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha1(f"{time.time()}-{cmd}".encode("utf-8")).hexdigest()[:10]
+    path = Path(log_dir) / f"cmd-{digest}.log"
+    path.write_text(raw, encoding="utf-8", errors="replace")
+    return str(path)
+
+
+def compress_text(
+    raw: str,
+    cmd: str,
+    mode: str | None = None,
+    max_lines: int = 120,
+    max_chars: int = 12000,
+    log_dir: str = "/tmp/cc-governor-logs",
+) -> tuple[str, int]:
+    cleaned = strip_ansi(raw)
+    lines = cleaned.splitlines()
+    chosen_mode = mode or detect_mode(cmd)
+
+    if chosen_mode == "test":
+        out_lines, omitted = compress_test_output(lines, max_lines)
+    else:
+        out_lines, omitted = compress_generic(lines, max_lines)
+
+    result = "\n".join(out_lines)
+    char_truncated = False
+    if len(result) > max_chars:
+        half = max_chars // 2 - 40
+        result = result[:half] + f"\n... [{len(result) - max_chars} chars omitted] ...\n" + result[-half:]
+        char_truncated = True
+
+    saved_bytes = max(0, len(raw.encode("utf-8", errors="replace")) - len(result.encode("utf-8", errors="replace")))
+    if omitted > 0 or char_truncated:
+        log_path = save_full_log(cleaned, cmd, log_dir)
+        result += (
+            f"\n[cc-gov: compressed {len(lines)} lines ({len(cleaned)} chars) -> "
+            f"full output saved to {log_path} (use Read with offset/limit if needed)]"
+        )
+    return result, saved_bytes
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run a command and compress verbose output.")
+    parser.add_argument("--mode", choices=["auto", "test", "generic"], default="auto")
+    parser.add_argument("--session-id", default=os.environ.get("CLAUDE_SESSION_ID", "default"))
+    parser.add_argument("--max-lines", type=int, default=int(os.environ.get("CC_GOV_MAX_LINES", "120")))
+    parser.add_argument("--max-chars", type=int, default=int(os.environ.get("CC_GOV_MAX_CHARS", "12000")))
+    parser.add_argument("--log-dir", default=os.environ.get("CC_GOV_LOG_DIR", "/tmp/cc-governor-logs"))
+    parser.add_argument("command", help="Shell command string to execute")
+    args = parser.parse_args()
+
+    proc = subprocess.run(
+        args.command,
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+
+    output, saved_bytes = compress_text(
+        proc.stdout or "",
+        cmd=args.command,
+        mode=None if args.mode == "auto" else args.mode,
+        max_lines=args.max_lines,
+        max_chars=args.max_chars,
+        log_dir=args.log_dir,
+    )
+    if saved_bytes > 500:
+        try:
+            st = StateStore()
+            st.record_saving(args.session_id, "output_compress", "compressed_bash", saved_bytes, args.command[:80])
+            st.close()
+        except Exception:
+            pass
+
+    if output:
+        sys.stdout.write(output)
+        if not output.endswith("\n"):
+            sys.stdout.write("\n")
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

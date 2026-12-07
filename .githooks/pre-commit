@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+# Syntax check all Python files
+python3 -m py_compile bin/cc-gov bin/cc-hook bin/compact-cmd core/*.py plugins/*/*.py tests/*.py
+
+# Optional ruff lint & format check if installed
+if command -v ruff >/dev/null 2>&1; then
+  ruff check core plugins tests bin/cc-gov bin/cc-hook bin/compact-cmd
+fi
+
+# Run full unit test suite
+python3 -m unittest discover -s tests -v

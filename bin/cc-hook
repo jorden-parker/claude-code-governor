@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Single hook entry point registered in Claude Code's settings.json."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from core.dispatcher import dispatch_event  # noqa: E402
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        return 0
+    event_name = sys.argv[1]
+    raw = sys.stdin.read().strip()
+    event: dict = {}
+    if raw:
+        try:
+            event = json.loads(raw)
+        except json.JSONDecodeError:
+            event = {}
+
+    code, stdout_text, stderr_text = dispatch_event(event_name, event)
+    if stdout_text:
+        sys.stdout.write(stdout_text)
+    if stderr_text:
+        sys.stderr.write(stderr_text)
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

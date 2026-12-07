@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+msg_file="$1"
+first_line="$(head -n 1 "$msg_file")"
+
+if [[ ! "$first_line" =~ ^(feat|fix|chore|docs|style|refactor|perf|test|build|ci|revert)(\([a-zA-Z0-9._/-]+\))?(!)?:\ .+ ]]; then
+  echo "ERROR: Commit message must follow Conventional Commits (e.g. 'feat: add opusplan profile')." >&2
+  echo "Got: $first_line" >&2
+  exit 1
+fi

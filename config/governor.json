@@ -1,0 +1,136 @@
+{
+  "bedrock": {
+    "enabled": "auto",
+    "region": null,
+    "models": {
+      "opus": "opus",
+      "sonnet": "sonnet",
+      "haiku": "haiku"
+    },
+    "note": "'auto' inherits your machine's existing Bedrock/Anthropic/Vertex setup untouched. Set to true only if you want cc-gov to force CLAUDE_CODE_USE_BEDROCK=1."
+  },
+  "plans_directory": "./plans",
+  "default_profile": "opus-lean",
+  "profiles": {
+    "opusplan": {
+      "description": "Opus in Plan Mode, Sonnet in execution, subagents forced to Haiku (low effort).",
+      "model": "opusplan",
+      "effort": "medium",
+      "subagent_model": "haiku",
+      "subagent_model_force": true,
+      "subagent_effort": "low",
+      "small_fast_model": "haiku",
+      "session_warn_usd": 2.5,
+      "session_hard_cap_usd": 6.0
+    },
+    "opus-lean": {
+      "description": "Main session on Opus (medium effort), all subagents forced to Haiku (low effort).",
+      "model": "opus",
+      "effort": "medium",
+      "subagent_model": "haiku",
+      "subagent_model_force": true,
+      "subagent_effort": "low",
+      "small_fast_model": "haiku",
+      "session_warn_usd": 3.0,
+      "session_hard_cap_usd": 8.0
+    },
+    "opus-deep": {
+      "description": "Main session on Opus (high effort) for hard architecture/debugging, subagents on Sonnet (low effort).",
+      "model": "opus",
+      "effort": "high",
+      "subagent_model": "sonnet",
+      "subagent_model_force": true,
+      "subagent_effort": "low",
+      "small_fast_model": "haiku",
+      "session_warn_usd": 6.0,
+      "session_hard_cap_usd": 15.0
+    },
+    "sonnet-lean": {
+      "description": "Main session on Sonnet (medium effort), subagents forced to Haiku (low effort).",
+      "model": "sonnet",
+      "effort": "medium",
+      "subagent_model": "haiku",
+      "subagent_model_force": true,
+      "subagent_effort": "low",
+      "small_fast_model": "haiku",
+      "session_warn_usd": 1.5,
+      "session_hard_cap_usd": 4.0
+    },
+    "haiku-fast": {
+      "description": "All Haiku for quick lookups, mechanical refactors, and simple scripts.",
+      "model": "haiku",
+      "effort": "low",
+      "subagent_model": "haiku",
+      "subagent_model_force": true,
+      "subagent_effort": "low",
+      "small_fast_model": "haiku",
+      "session_warn_usd": 0.5,
+      "session_hard_cap_usd": 1.5
+    }
+  },
+  "pricing_per_million_usd": {
+    "opus": { "input": 15.0, "output": 75.0, "cache_write": 18.75, "cache_read": 1.5 },
+    "sonnet": { "input": 3.0, "output": 15.0, "cache_write": 3.75, "cache_read": 0.3 },
+    "haiku": { "input": 0.8, "output": 4.0, "cache_write": 1.0, "cache_read": 0.08 }
+  },
+  "plugins": {
+    "cost_guard": {
+      "enabled": true,
+      "session_warn_usd": 3.0,
+      "session_hard_cap_usd": 8.0,
+      "daily_warn_usd": 20.0,
+      "daily_hard_cap_usd": 50.0,
+      "max_consecutive_tool_errors": 5,
+      "context_warn_pct": 55,
+      "context_critical_pct": 70
+    },
+    "read_guard": {
+      "enabled": true,
+      "max_unbounded_file_kb": 150,
+      "packs": ["lockfiles", "build_artifacts", "generated_code", "large_assets"],
+      "custom_blocked_basenames": [],
+      "custom_blocked_segments": [],
+      "custom_blocked_suffixes": []
+    },
+    "read_dedup": {
+      "enabled": true,
+      "recent_turn_window": 12,
+      "soft_block_once": true,
+      "include_outline": true,
+      "max_outline_symbols": 25
+    },
+    "output_compress": {
+      "enabled": true,
+      "max_lines": 120,
+      "max_chars": 12000,
+      "log_dir": "/tmp/cc-governor-logs",
+      "wrap_prefixes": [
+        "pytest", "python -m pytest", "python3 -m pytest", "uv run pytest",
+        "npm test", "npm run test", "pnpm test", "yarn test",
+        "npx jest", "npx vitest", "vitest", "jest", "playwright test", "npx playwright test",
+        "cargo test", "cargo check", "cargo build", "go test",
+        "mvn test", "gradle test", "./gradlew test",
+        "tsc", "npx tsc", "eslint", "npx eslint", "biome check", "npx biome check", "ruff check",
+        "git diff", "git log", "git show"
+      ]
+    },
+    "session_checkpoint": {
+      "enabled": true,
+      "inject_on_session_start": true,
+      "emit_precompact_guidance": true,
+      "max_recent_files": 12
+    },
+    "fast_check": {
+      "enabled": false,
+      "timeout_seconds": 8,
+      "block_on_failure": false,
+      "commands_by_ext": {
+        ".py": ["ruff", "check", "--quiet", "{file}"],
+        ".ts": ["npx", "--no-install", "biome", "check", "{file}"],
+        ".tsx": ["npx", "--no-install", "biome", "check", "{file}"],
+        ".js": ["npx", "--no-install", "biome", "check", "{file}"],
+        ".jsx": ["npx", "--no-install", "biome", "check", "{file}"]
+      }
+    }
+  }
+}
