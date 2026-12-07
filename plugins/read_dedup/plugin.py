@@ -62,7 +62,7 @@ class Plugin(GovernorPlugin):
         resolved = str(p.resolve())
         stat_info = p.stat()
         mtime_ns = stat_info.st_mtime_ns
-        offset_val = int(tool_input.get("offset") or 0)
+        offset_val = max(1, int(tool_input.get("offset") or 1))
         limit_val = int(tool_input.get("limit")) if tool_input.get("limit") is not None else -1
 
         meta = self.store.get_session_meta(session_id)
@@ -124,7 +124,7 @@ class Plugin(GovernorPlugin):
             p = Path(fp)
             if not p.exists() or not p.is_file():
                 return None
-            offset_val = int(tool_input.get("offset") or 0)
+            offset_val = max(1, int(tool_input.get("offset") or 1))
             limit_val = int(tool_input.get("limit")) if tool_input.get("limit") is not None else -1
             outline = (
                 extract_outline(p, max_symbols=int(self.cfg.get("max_outline_symbols", 25)))

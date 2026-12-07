@@ -11,17 +11,71 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(os.environ.get("CC_GOV_CONFIG", str(ROOT / "config" / "governor.json")))
+USER_CONFIG_PATH = Path(
+    os.environ.get("CC_GOV_USER_CONFIG", str(Path.home() / ".config" / "claude-code-governor" / "config.json"))
+)
 CACHE_DIR = Path(
     os.environ.get("CC_GOV_CACHE_DIR", str(Path.home() / ".cache" / "claude-code-governor"))
 )
+DEFAULT_UNBOUNDED_READ_LINES = 2000
+
+
+def get_cache_dir() -> Path:
+    return Path(os.environ.get("CC_GOV_CACHE_DIR", str(Path.home() / ".cache" / "claude-code-governor")))
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    merged = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
 
 
 def load_config(path: Path | None = None) -> dict:
-    target = path or CONFIG_PATH
+    target = path or Path(os.environ.get("CC_GOV_CONFIG", str(CONFIG_PATH)))
     try:
-        return json.loads(target.read_text(encoding="utf-8"))
+        base = json.loads(target.read_text(encoding="utf-8"))
     except Exception:
-        return {}
+        base = {}
+    if path is None:
+        user_path = Path(os.environ.get("CC_GOV_USER_CONFIG", str(USER_CONFIG_PATH)))
+        if user_path.exists():
+            try:
+                override = json.loads(user_path.read_text(encoding="utf-8"))
+                if isinstance(override, dict):
+                    base = _deep_merge(base, override)
+            except Exception:
+                pass
+    return base
+
+
+def calculate_usage_cost(usage: dict, rates: dict) -> float:
+    """Compute USD cost for a single Anthropic/Bedrock usage payload."""
+    inp = int(usage.get("input_tokens", 0) or 0)
+    out = int(usage.get("output_tokens", 0) or 0)
+    cw_total = int(usage.get("cache_creation_input_tokens", 0) or 0)
+    cr = int(usage.get("cache_read_input_tokens", 0) or 0)
+
+    input_rate = float(rates.get("input", 5.0))
+    output_rate = float(rates.get("output", 25.0))
+    cw_5m_rate = float(rates.get("cache_write", input_rate * 1.25))
+    cw_1h_rate = float(rates.get("cache_write_1h", input_rate * 2.0))
+    cr_rate = float(rates.get("cache_read", input_rate * 0.1))
+
+    cc_detail = usage.get("cache_creation")
+    if isinstance(cc_detail, dict) and (
+        cc_detail.get("ephemeral_1h_input_tokens") or cc_detail.get("ephemeral_5m_input_tokens")
+    ):
+        cw_5m = int(cc_detail.get("ephemeral_5m_input_tokens", 0) or 0)
+        cw_1h = int(cc_detail.get("ephemeral_1h_input_tokens", 0) or 0)
+        cw_cost = cw_5m * cw_5m_rate + cw_1h * cw_1h_rate
+    else:
+        cw_cost = cw_total * cw_5m_rate
+
+    return (inp * input_rate + out * output_rate + cw_cost + cr * cr_rate) / 1_000_000.0
 
 
 def env_float(name: str, default: float) -> float:
@@ -49,7 +103,7 @@ class StateStore:
     """Concurrency-safe SQLite store (WAL mode) shared across all plugins."""
 
     def __init__(self, db_path: Path | None = None) -> None:
-        self.db_path = db_path or (CACHE_DIR / "state.db")
+        self.db_path = db_path or (get_cache_dir() / "state.db")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         self.conn.row_factory = sqlite3.Row
@@ -67,6 +121,8 @@ class StateStore:
                 last_usd REAL NOT NULL DEFAULT 0.0,
                 authoritative_usd REAL,
                 authoritative_at REAL NOT NULL DEFAULT 0.0,
+                warned_session_cap INTEGER NOT NULL DEFAULT 0,
+                warned_daily_cap INTEGER NOT NULL DEFAULT 0,
                 updated_at REAL NOT NULL
             );
 
@@ -131,6 +187,10 @@ class StateStore:
             self.conn.execute("ALTER TABLE session_meta ADD COLUMN authoritative_usd REAL")
         if "authoritative_at" not in cols:
             self.conn.execute("ALTER TABLE session_meta ADD COLUMN authoritative_at REAL NOT NULL DEFAULT 0.0")
+        if "warned_session_cap" not in cols:
+            self.conn.execute("ALTER TABLE session_meta ADD COLUMN warned_session_cap INTEGER NOT NULL DEFAULT 0")
+        if "warned_daily_cap" not in cols:
+            self.conn.execute("ALTER TABLE session_meta ADD COLUMN warned_daily_cap INTEGER NOT NULL DEFAULT 0")
         self.conn.commit()
 
     def close(self) -> None:
@@ -149,8 +209,37 @@ class StateStore:
                 "last_usd": 0.0,
                 "authoritative_usd": None,
                 "authoritative_at": 0.0,
+                "warned_session_cap": 0,
+                "warned_daily_cap": 0,
             }
         return dict(row)
+
+    def mark_warned(self, session_id: str, kind: str) -> bool:
+        """Mark a budget warning ('session' or 'daily') once per session. Returns True if newly marked."""
+        col = "warned_session_cap" if kind == "session" else "warned_daily_cap"
+        meta = self.get_session_meta(session_id)
+        if int(meta.get(col, 0)):
+            return False
+        now = time.time()
+        self.conn.execute(
+            f"""
+            INSERT INTO session_meta(session_id, turn_count, error_streak, last_usd, {col}, updated_at)
+            VALUES (?, 0, 0, 0.0, 1, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                {col} = 1,
+                updated_at = excluded.updated_at
+            """,
+            (session_id, now),
+        )
+        self.conn.commit()
+        return True
+
+    def get_daily_spend(self, day: str | None = None) -> float:
+        target_day = day or dt.date.today().isoformat()
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(usd), 0.0) AS total FROM daily_spend WHERE day = ?", (target_day,)
+        ).fetchone()
+        return float(row["total"]) if row else 0.0
 
     def record_authoritative_cost(self, session_id: str, total_usd: float) -> None:
         now = time.time()
@@ -275,15 +364,20 @@ class StateStore:
             """,
             (session_id, file_path, mtime_ns, min_turn),
         ).fetchall()
+        req_off = max(1, offset_val)
         for row in rows:
-            prev_off = int(row["offset_val"])
+            prev_off = max(1, int(row["offset_val"]))
             prev_lim = int(row["limit_val"])
-            # Previous read was full file (limit_val == -1 and offset_val == 0)
-            if prev_lim == -1 and prev_off == 0:
-                return dict(row)
+            # Previous read was unbounded from start of file (Claude Code truncates at ~2000 lines)
+            if prev_lim == -1 and prev_off == 1:
+                if limit_val == -1 and req_off == 1:
+                    return dict(row)
+                if limit_val > 0 and (req_off + limit_val - 1) <= DEFAULT_UNBOUNDED_READ_LINES:
+                    return dict(row)
+                continue
             # Current request is a subset of previous bounded read
             if prev_lim > 0 and limit_val > 0:
-                if offset_val >= prev_off and (offset_val + limit_val) <= (prev_off + prev_lim):
+                if req_off >= prev_off and (req_off + limit_val) <= (prev_off + prev_lim):
                     return dict(row)
         return None
 

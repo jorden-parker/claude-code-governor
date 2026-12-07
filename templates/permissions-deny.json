@@ -1,0 +1,37 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./package-lock.json)",
+      "Read(./yarn.lock)",
+      "Read(./pnpm-lock.yaml)",
+      "Read(./Cargo.lock)",
+      "Read(./poetry.lock)",
+      "Read(./composer.lock)",
+      "Read(./Gemfile.lock)",
+      "Read(./go.sum)",
+      "Read(./uv.lock)",
+      "Read(./bun.lockb)",
+      "Read(./bun.lock)",
+      "Read(./node_modules/**)",
+      "Read(./.venv/**)",
+      "Read(./venv/**)",
+      "Read(./__pycache__/**)",
+      "Read(./vendor/**)",
+      "Read(./dist/**)",
+      "Read(./build/**)",
+      "Read(./out/**)",
+      "Read(./.next/**)",
+      "Read(./.nuxt/**)",
+      "Read(./.turbo/**)",
+      "Read(./storybook-static/**)",
+      "Read(./__generated__/**)",
+      "Read(./target/**)",
+      "Read(./coverage/**)",
+      "Read(./**/*.min.js)",
+      "Read(./**/*.min.css)",
+      "Read(./**/*.bundle.js)",
+      "Read(./**/*.map)",
+      "Read(./**/*.snap)"
+    ]
+  }
+}

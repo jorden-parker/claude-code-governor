@@ -5,7 +5,7 @@ from __future__ import annotations
 import shlex
 
 from core.plugin_base import GovernorPlugin, HookResult
-from core.state import ROOT
+from core.state import ROOT, get_cache_dir
 
 COMPACT_BIN = str(ROOT / "bin" / "compact-cmd")
 
@@ -26,7 +26,7 @@ class Plugin(GovernorPlugin):
 
         if "compact-cmd" in command or "\n" in command or "<<" in command:
             return None
-        if any(op in command for op in ("|", "&&", "||", ";", ">", "<")):
+        if any(op in command for op in ("|", "&&", "||", ";", ">", "<", "$(", "`")):
             return None
 
         prefixes = self.cfg.get("wrap_prefixes", [])
@@ -36,7 +36,7 @@ class Plugin(GovernorPlugin):
 
         max_lines = int(self.cfg.get("max_lines", 120))
         max_chars = int(self.cfg.get("max_chars", 12000))
-        log_dir = str(self.cfg.get("log_dir", "/tmp/cc-governor-logs"))
+        log_dir = str(self.cfg.get("log_dir") or (get_cache_dir() / "logs"))
         session_id = event.get("session_id") or "default"
 
         wrapped = (
@@ -48,4 +48,5 @@ class Plugin(GovernorPlugin):
         )
         updated = dict(tool_input)
         updated["command"] = wrapped
-        return HookResult(permission_decision="allow", updated_input=updated)
+        # Intentionally omit permission_decision so Claude Code still applies normal permission checks.
+        return HookResult(updated_input=updated)

@@ -6,7 +6,23 @@ import datetime as dt
 import json
 from pathlib import Path
 
-from core.state import StateStore, classify_model_tier
+from core.state import StateStore, calculate_usage_cost, classify_model_tier
+
+
+def _parse_entry_ts(entry: dict) -> float | None:
+    ts = entry.get("timestamp")
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    if isinstance(ts, str) and ts:
+        try:
+            iso = ts[:-1] + "+00:00" if ts.endswith("Z") else ts
+            parsed = dt.datetime.fromisoformat(iso)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            return parsed.timestamp()
+        except ValueError:
+            return None
+    return None
 
 
 def analyze_claude_transcripts(
@@ -14,14 +30,17 @@ def analyze_claude_transcripts(
     pricing: dict,
     days: int = 7,
 ) -> dict:
-    cutoff_ts = (dt.datetime.now() - dt.timedelta(days=days)).timestamp()
+    cutoff_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).timestamp()
     by_tier = {
         "opus": {"usd": 0.0, "input": 0, "output": 0, "cache_write": 0, "cache_read": 0, "turns": 0},
         "sonnet": {"usd": 0.0, "input": 0, "output": 0, "cache_write": 0, "cache_read": 0, "turns": 0},
         "haiku": {"usd": 0.0, "input": 0, "output": 0, "cache_write": 0, "cache_read": 0, "turns": 0},
     }
     session_count = 0
-    seen_ids: set[str] = set()
+    # Deduplicate streaming chunks globally by message/request id, keeping the LAST
+    # (most complete) usage record for each API response.
+    records_by_key: dict[str, tuple[str, dict]] = {}
+    anonymous_records: list[tuple[str, dict]] = []
 
     if projects_dir.exists():
         for jsonl in projects_dir.rglob("*.jsonl"):
@@ -41,39 +60,40 @@ def analyze_claude_transcripts(
                         entry = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    entry_ts = _parse_entry_ts(entry)
+                    if entry_ts is not None and entry_ts < cutoff_ts:
+                        continue
                     msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
                     usage = msg.get("usage")
                     if not isinstance(usage, dict):
                         continue
-                    msg_id = msg.get("id") or entry.get("uuid")
-                    if msg_id:
-                        if msg_id in seen_ids:
-                            continue
-                        seen_ids.add(msg_id)
 
                     had_usage = True
-                    tier = classify_model_tier(msg.get("model") or entry.get("model") or "opus")
-                    bucket = by_tier[tier]
-                    rates = pricing.get(tier, pricing.get("opus", {}))
-
-                    inp = int(usage.get("input_tokens", 0) or 0)
-                    out = int(usage.get("output_tokens", 0) or 0)
-                    cw = int(usage.get("cache_creation_input_tokens", 0) or 0)
-                    cr = int(usage.get("cache_read_input_tokens", 0) or 0)
-
-                    bucket["input"] += inp
-                    bucket["output"] += out
-                    bucket["cache_write"] += cw
-                    bucket["cache_read"] += cr
-                    bucket["turns"] += 1
-                    bucket["usd"] += (
-                        inp * rates.get("input", 5.0)
-                        + out * rates.get("output", 25.0)
-                        + cw * rates.get("cache_write", 6.25)
-                        + cr * rates.get("cache_read", 0.5)
-                    ) / 1_000_000.0
+                    model_id = msg.get("model") or entry.get("model") or "opus"
+                    dedup_key = msg.get("id") or entry.get("requestId") or entry.get("uuid")
+                    if dedup_key:
+                        records_by_key[str(dedup_key)] = (model_id, usage)
+                    else:
+                        anonymous_records.append((model_id, usage))
             if had_usage:
                 session_count += 1
+
+    for model_id, usage in list(records_by_key.values()) + anonymous_records:
+        tier = classify_model_tier(model_id)
+        bucket = by_tier[tier]
+        rates = pricing.get(tier, pricing.get("opus", {}))
+
+        inp = int(usage.get("input_tokens", 0) or 0)
+        out = int(usage.get("output_tokens", 0) or 0)
+        cw = int(usage.get("cache_creation_input_tokens", 0) or 0)
+        cr = int(usage.get("cache_read_input_tokens", 0) or 0)
+
+        bucket["input"] += inp
+        bucket["output"] += out
+        bucket["cache_write"] += cw
+        bucket["cache_read"] += cr
+        bucket["turns"] += 1
+        bucket["usd"] += calculate_usage_cost(usage, rates)
 
     total_usd = sum(b["usd"] for b in by_tier.values())
     total_cache_read = sum(b["cache_read"] for b in by_tier.values())

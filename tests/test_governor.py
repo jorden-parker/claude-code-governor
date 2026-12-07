@@ -40,6 +40,15 @@ class GovernorTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
         self.tmp = Path(self.tmpdir.name)
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "CC_GOV_CACHE_DIR": str(self.tmp / "cache"),
+                "CC_GOV_USER_CONFIG": str(self.tmp / "no-user-config.json"),
+            },
+            clear=False,
+        )
+        self._env_patch.start()
         self.db_path = self.tmp / "state.db"
         self.store = StateStore(db_path=self.db_path)
         self.config = copy.deepcopy(load_config(ROOT / "config" / "governor.json"))
@@ -49,6 +58,7 @@ class GovernorTestBase(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.store.close()
+        self._env_patch.stop()
         self.tmpdir.cleanup()
 
 
@@ -101,6 +111,8 @@ class TestReadGuard(GovernorTestBase):
         big_txt = self.tmp / "huge.txt"
         big_txt.write_bytes(b"a\n" * (85 * 1024))  # ~170 KB (> 150 KB)
         self._assert_denied(self._pre_read(big_txt), "huge.txt")
+        # offset alone without limit must still be denied
+        self._assert_denied(self._pre_read(big_txt, offset=1), "huge.txt")
         self._assert_allowed(self._pre_read(big_txt, limit=50))
 
         svg_file = self.tmp / "diagram.svg"
@@ -112,6 +124,46 @@ class TestReadGuard(GovernorTestBase):
         csv_file.write_bytes(b"col1,col2\n" + b"1,2\n" * (45 * 1024))  # >150 KB .csv
         self._assert_denied(self._pre_read(csv_file), "data.csv")
         self._assert_allowed(self._pre_read(csv_file, limit=50))
+
+    def test_relative_segment_matching_and_bash_cat_accuracy(self) -> None:
+        # Ancestor directory named "build" outside repo cwd must NOT block repo source files
+        repo_root = self.tmp / "build" / "my-repo"
+        src_file = repo_root / "src" / "main.py"
+        src_file.parent.mkdir(parents=True)
+        src_file.write_text("print('ok')\n", encoding="utf-8")
+        res = dispatch_event(
+            "PreToolUse",
+            {
+                "session_id": "s-rg-rel",
+                "cwd": str(repo_root),
+                "tool_name": "Read",
+                "tool_input": {"file_path": str(src_file)},
+            },
+            config=self.config,
+            store=self.store,
+        )
+        self._assert_allowed(res)
+
+        # Bash `cat` on actual lockfile is denied; mentioning lockfile after pipe is allowed
+        cat_lock = dispatch_event(
+            "PreToolUse",
+            {"session_id": "s-rg-cat", "tool_name": "Bash", "tool_input": {"command": "cat ./package-lock.json"}},
+            config=self.config,
+            store=self.store,
+        )
+        self._assert_denied(cat_lock, "package-lock.json")
+
+        cat_notes = dispatch_event(
+            "PreToolUse",
+            {
+                "session_id": "s-rg-cat",
+                "tool_name": "Bash",
+                "tool_input": {"command": "cat README.md | grep package-lock.json"},
+            },
+            config=self.config,
+            store=self.store,
+        )
+        self._assert_allowed(cat_notes)
 
 
 class TestReadDedup(GovernorTestBase):
@@ -228,9 +280,55 @@ class TestReadDedup(GovernorTestBase):
         self.assertEqual(code, 0)
         self.assertEqual(stdout, "")
 
+    def test_unbounded_read_does_not_block_reads_past_2000_lines_and_normalizes_offset(self) -> None:
+        py_file = self._write_sample_py()
+        sid = "s-dedup-bounds"
+
+        # Initial unbounded read covers lines 1..2000
+        dispatch_event(
+            "PostToolUse",
+            {"session_id": sid, "tool_name": "Read", "tool_input": {"file_path": str(py_file)}},
+            config=self.config,
+            store=self.store,
+        )
+        # Reading past line 2000 (truncated tail) must NOT be blocked
+        code, stdout, _ = dispatch_event(
+            "PreToolUse",
+            {
+                "session_id": sid,
+                "tool_name": "Read",
+                "tool_input": {"file_path": str(py_file), "offset": 2001, "limit": 200},
+            },
+            config=self.config,
+            store=self.store,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout, "")
+
+        # Bounded read offset=1, limit=100 should cover omitted-offset limit=50
+        sid2 = "s-dedup-off1"
+        dispatch_event(
+            "PostToolUse",
+            {
+                "session_id": sid2,
+                "tool_name": "Read",
+                "tool_input": {"file_path": str(py_file), "offset": 1, "limit": 100},
+            },
+            config=self.config,
+            store=self.store,
+        )
+        code, stdout, _ = dispatch_event(
+            "PreToolUse",
+            {"session_id": sid2, "tool_name": "Read", "tool_input": {"file_path": str(py_file), "limit": 50}},
+            config=self.config,
+            store=self.store,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
 
 class TestOutputCompress(GovernorTestBase):
-    def test_pretooluse_rewrites_pytest_and_skips_piped(self) -> None:
+    def test_pretooluse_rewrites_pytest_without_auto_allow_and_skips_unsafe_shell(self) -> None:
         code, stdout, _ = dispatch_event(
             "PreToolUse",
             {"session_id": "s-oc", "tool_name": "Bash", "tool_input": {"command": "pytest tests/"}},
@@ -240,29 +338,35 @@ class TestOutputCompress(GovernorTestBase):
         self.assertEqual(code, 0)
         data = json.loads(stdout)
         hook_out = data["hookSpecificOutput"]
-        self.assertEqual(hook_out["permissionDecision"], "allow")
+        # Must NOT return permissionDecision="allow" (would bypass Claude Code's permission prompt)
+        self.assertNotIn("permissionDecision", hook_out)
         rewritten = hook_out["updatedInput"]["command"]
         self.assertIn("compact-cmd", rewritten)
         self.assertIn("pytest tests/", rewritten)
 
-        # Piped command must be left untouched
-        code, stdout, _ = dispatch_event(
-            "PreToolUse",
-            {"session_id": "s-oc", "tool_name": "Bash", "tool_input": {"command": "pytest tests/ | grep FAIL"}},
-            config=self.config,
-            store=self.store,
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(stdout, "")
+        # Piped and command-substitution commands must be left untouched
+        for unsafe_cmd in (
+            "pytest tests/ | grep FAIL",
+            "git diff $(whoami)",
+            "git diff `whoami`",
+        ):
+            code, stdout, _ = dispatch_event(
+                "PreToolUse",
+                {"session_id": "s-oc", "tool_name": "Bash", "tool_input": {"command": unsafe_cmd}},
+                config=self.config,
+                store=self.store,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(stdout, "", f"Should not rewrite: {unsafe_cmd}")
 
-    def test_compact_cmd_compresses_preserves_exit_code_and_records_savings(self) -> None:
+    def test_compact_cmd_compresses_pytest_verbose_preserves_exit_code_and_records_savings(self) -> None:
         compact_bin = str(ROOT / "bin" / "compact-cmd")
         log_dir = self.tmp / "compact-logs"
-        # Emits 200 verbose pytest-style PASS lines + a failure line and exits with 2
+        # Emits pytest banner + 200 standard `pytest -v` PASSED lines + a failure line and exits with 2
         inner_script = (
             "import sys; "
-            "[print(f'tests/test_mod.py::test_case_{i} PASSED' if i % 2 else f'PASS test_{i} ' + 'x'*20) "
-            "for i in range(200)]; "
+            "print('============================= test session starts =============================='); "
+            "[print(f'tests/test_mod.py::test_case_{i} PASSED [ 50%]') for i in range(200)]; "
             "print('FAILED tests/test_mod.py::test_broken - AssertionError: boom'); "
             "sys.exit(2)"
         )
@@ -292,8 +396,8 @@ class TestOutputCompress(GovernorTestBase):
         )
         self.assertEqual(proc.returncode, 2)
         self.assertIn("FAILED tests/test_mod.py::test_broken", proc.stdout)
-        self.assertIn("[cc-gov: compressed 201 lines", proc.stdout)
-        self.assertLess(len(proc.stdout.splitlines()), 60)
+        self.assertIn("[cc-gov: compressed 202 lines", proc.stdout)
+        self.assertLess(len(proc.stdout.splitlines()), 40)
         self.assertTrue(any(log_dir.glob("cmd-*.log")))
 
         # Verify savings recorded in StateStore under CC_GOV_CACHE_DIR
@@ -343,16 +447,52 @@ class TestCostGuard(GovernorTestBase):
             )
             self.assertEqual(code, 0)
 
-        # Over hard cap ($0.20) -> exit 2
+        # Over hard cap ($0.20) -> stops session with continue=false on PostToolUse and PreToolUse
         with mock.patch.dict(os.environ, {"CC_GOV_SESSION_HARD_CAP_USD": "0.20", "CC_GOV_SESSION_WARN_USD": "0.10"}):
-            code, _, stderr = dispatch_event(
+            code, stdout, _ = dispatch_event(
                 "PostToolUse",
                 {"session_id": "s-cost-over", "tool_name": "Read", "transcript_path": str(tp)},
                 config=self.config,
                 store=self.store,
             )
-            self.assertEqual(code, 2)
-            self.assertIn("SESSION CAP REACHED", stderr)
+            self.assertEqual(code, 0)
+            payload = json.loads(stdout)
+            self.assertIs(payload["continue"], False)
+            self.assertIn("SESSION CAP REACHED", payload["stopReason"])
+
+            # Subsequent PreToolUse is also stopped immediately
+            code, pre_out, _ = dispatch_event(
+                "PreToolUse",
+                {"session_id": "s-cost-over", "tool_name": "Edit", "tool_input": {}},
+                config=self.config,
+                store=self.store,
+            )
+            self.assertEqual(code, 0)
+            pre_payload = json.loads(pre_out)
+            self.assertIs(pre_payload["continue"], False)
+            self.assertIn("SESSION CAP REACHED", pre_payload["stopReason"])
+
+        # Warning threshold emits additionalContext once, then throttles
+        with mock.patch.dict(os.environ, {"CC_GOV_SESSION_HARD_CAP_USD": "2.00", "CC_GOV_SESSION_WARN_USD": "0.20"}):
+            code, warn_out, _ = dispatch_event(
+                "PostToolUse",
+                {"session_id": "s-cost-warn", "tool_name": "Read", "transcript_path": str(tp)},
+                config=self.config,
+                store=self.store,
+            )
+            self.assertEqual(code, 0)
+            warn_payload = json.loads(warn_out)
+            self.assertIn("Budget notice", warn_payload["hookSpecificOutput"]["additionalContext"])
+
+            # Second call does not spam the warning again
+            code, warn_out2, _ = dispatch_event(
+                "PostToolUse",
+                {"session_id": "s-cost-warn", "tool_name": "Read", "transcript_path": str(tp)},
+                config=self.config,
+                store=self.store,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(warn_out2, "")
 
     def test_authoritative_cost_from_statusline_overrides_transcript_estimate(self) -> None:
         # Transcript would estimate >$6, but Claude Code statusLine reports $1.99
@@ -384,15 +524,16 @@ class TestCostGuard(GovernorTestBase):
             store=self.store,
         )
         with mock.patch.dict(os.environ, {"CC_GOV_SESSION_HARD_CAP_USD": "6.00", "CC_GOV_SESSION_WARN_USD": "2.50"}):
-            code, _, _ = dispatch_event(
+            code, stdout, _ = dispatch_event(
                 "PostToolUse",
                 {"session_id": "s-auth", "tool_name": "Read", "transcript_path": str(tp)},
                 config=self.config,
                 store=self.store,
             )
             self.assertEqual(code, 0)
+            self.assertEqual(stdout, "")
 
-        # Once statusLine reports $6.05, PostToolUse trips the $6.00 cap
+        # Once statusLine reports $6.05, PostToolUse trips the $6.00 cap with continue=false
         dispatch_event(
             "statusLine",
             {
@@ -405,53 +546,60 @@ class TestCostGuard(GovernorTestBase):
             store=self.store,
         )
         with mock.patch.dict(os.environ, {"CC_GOV_SESSION_HARD_CAP_USD": "6.00", "CC_GOV_SESSION_WARN_USD": "2.50"}):
-            code, _, stderr = dispatch_event(
+            code, stdout, _ = dispatch_event(
                 "PostToolUse",
                 {"session_id": "s-auth", "tool_name": "Read", "transcript_path": str(tp)},
                 config=self.config,
                 store=self.store,
             )
-            self.assertEqual(code, 2)
-            self.assertIn("$6.05", stderr)
+            self.assertEqual(code, 0)
+            payload = json.loads(stdout)
+            self.assertIs(payload["continue"], False)
+            self.assertIn("$6.05", payload["stopReason"])
 
-    def test_retry_loop_circuit_breaker_and_reset(self) -> None:
+    def test_retry_loop_circuit_breaker_via_posttooluse_failure_and_reset(self) -> None:
         sid = "s-breaker"
         for i in range(4):
-            code, _, _ = dispatch_event(
-                "PostToolUse",
-                {"session_id": sid, "tool_name": "Bash", "tool_response": {"is_error": True}},
+            code, stdout, _ = dispatch_event(
+                "PostToolUseFailure",
+                {"session_id": sid, "tool_name": "Bash", "error": "Command exited 1"},
                 config=self.config,
                 store=self.store,
             )
-            self.assertEqual(code, 0, f"Unexpected block on error #{i + 1}")
+            self.assertEqual(code, 0, f"Unexpected exit on error #{i + 1}")
+            self.assertEqual(stdout, "", f"Unexpected block on error #{i + 1}")
 
-        # 5th consecutive error trips circuit breaker (exit 2)
-        code, _, stderr = dispatch_event(
-            "PostToolUse",
-            {"session_id": sid, "tool_name": "Bash", "tool_response": {"exitCode": 1}},
+        # 5th consecutive error trips circuit breaker with continue=false
+        code, stdout, _ = dispatch_event(
+            "PostToolUseFailure",
+            {"session_id": sid, "tool_name": "Bash", "error": "Command exited 1"},
             config=self.config,
             store=self.store,
         )
-        self.assertEqual(code, 2)
-        self.assertIn("CIRCUIT BREAKER", stderr)
+        self.assertEqual(code, 0)
+        payload = json.loads(stdout)
+        self.assertIs(payload["continue"], False)
+        self.assertIn("CIRCUIT BREAKER", payload["stopReason"])
 
         # Success resets error streak
-        code, _, _ = dispatch_event(
+        code, stdout, _ = dispatch_event(
             "PostToolUse",
             {"session_id": sid, "tool_name": "Bash", "tool_response": {"is_error": False, "exitCode": 0}},
             config=self.config,
             store=self.store,
         )
         self.assertEqual(code, 0)
+        self.assertEqual(stdout, "")
 
         # Next single error does not trip breaker
-        code, _, _ = dispatch_event(
-            "PostToolUse",
-            {"session_id": sid, "tool_name": "Bash", "tool_response": {"is_error": True}},
+        code, stdout, _ = dispatch_event(
+            "PostToolUseFailure",
+            {"session_id": sid, "tool_name": "Bash", "error": "Command exited 1"},
             config=self.config,
             store=self.store,
         )
         self.assertEqual(code, 0)
+        self.assertEqual(stdout, "")
 
     def test_status_line_nudges_and_ansi(self) -> None:
         base_event = {
@@ -507,14 +655,19 @@ class TestSessionCheckpoint(GovernorTestBase):
         )
         self.assertEqual(code, 0)
 
-        # Bash pytest populates last_test in branch checkpoint
+        # Bash pytest wrapped by compact-cmd unwraps cleanly to the real test command
+        wrapped_cmd = (
+            "/Users/dev/claude-code-governor/bin/compact-cmd "
+            "--session-id s-cp --max-lines 120 --max-chars 12000 "
+            "--log-dir /tmp/logs 'pytest tests/test_app.py'"
+        )
         code, _, _ = dispatch_event(
             "PostToolUse",
             {
                 "session_id": "s-cp",
                 "cwd": str(repo),
                 "tool_name": "Bash",
-                "tool_input": {"command": "pytest tests/test_app.py"},
+                "tool_input": {"command": wrapped_cmd},
                 "tool_response": {"exitCode": 0, "is_error": False},
             },
             config=self.config,
@@ -528,7 +681,37 @@ class TestSessionCheckpoint(GovernorTestBase):
         assert cp is not None
         self.assertEqual(cp["branch"], "feat/cp-test")
         self.assertIn("app.py", cp["files"])
-        self.assertIn("PASS: pytest tests/test_app.py", cp["last_test"])
+        self.assertEqual(cp["last_test"], "PASS: pytest tests/test_app.py")
+
+        # PostToolUseFailure updates last_test to FAIL
+        dispatch_event(
+            "PostToolUseFailure",
+            {
+                "session_id": "s-cp",
+                "cwd": str(repo),
+                "tool_name": "Bash",
+                "tool_input": {"command": wrapped_cmd},
+            },
+            config=self.config,
+            store=self.store,
+        )
+        cp_after_fail = self.store.get_checkpoint(repo_key)
+        assert cp_after_fail is not None
+        self.assertEqual(cp_after_fail["last_test"], "FAIL: pytest tests/test_app.py")
+
+        # Restore PASS for remaining assertions
+        dispatch_event(
+            "PostToolUse",
+            {
+                "session_id": "s-cp",
+                "cwd": str(repo),
+                "tool_name": "Bash",
+                "tool_input": {"command": "pytest tests/test_app.py"},
+                "tool_response": {"exitCode": 0, "is_error": False},
+            },
+            config=self.config,
+            store=self.store,
+        )
 
         # PreCompact emits plain-text guidance (NOT JSON hookSpecificOutput)
         code, pre_out, _ = dispatch_event(
@@ -545,6 +728,7 @@ class TestSessionCheckpoint(GovernorTestBase):
         self.assertIn("feat/cp-test", pre_out)
 
         # SessionStart outputs JSON with hookSpecificOutput.additionalContext
+        # and does NOT emit conflicting Plan Mode filename override by default
         code, ss_out, _ = dispatch_event(
             "SessionStart",
             {"session_id": "s-cp", "cwd": str(repo)},
@@ -559,6 +743,18 @@ class TestSessionCheckpoint(GovernorTestBase):
         self.assertIn("feat/cp-test", ctx)
         self.assertIn("app.py", ctx)
         self.assertIn("PASS: pytest tests/test_app.py", ctx)
+        self.assertNotIn("kebab-case", ctx)
+
+    def test_find_latest_plan_discovers_recent_global_plans(self) -> None:
+        from plugins.session_checkpoint.plugin import find_latest_plan
+
+        global_plans = self.tmp / "claude-plans"
+        global_plans.mkdir()
+        recent_plan = global_plans / "clever-falcon.md"
+        recent_plan.write_text("# Plan\n", encoding="utf-8")
+
+        found = find_latest_plan(str(self.tmp), None, global_plans_dir=global_plans, global_max_age_hours=24.0)
+        self.assertEqual(found, str(recent_plan))
 
 
 class TestFastCheck(GovernorTestBase):
@@ -626,6 +822,20 @@ class TestAnalytics(GovernorTestBase):
 
         transcript = proj / "session1.jsonl"
         entries = [
+            # First partial streaming chunk for msg-opus-1 (should be superseded by final chunk)
+            {
+                "message": {
+                    "id": "msg-opus-1",
+                    "model": "us.anthropic.claude-opus-4-6-v1",
+                    "usage": {
+                        "input_tokens": 1_000_000,
+                        "output_tokens": 1,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 3_000_000,
+                    },
+                }
+            },
+            # Final complete streaming chunk for msg-opus-1 (must be the one counted!)
             {
                 "message": {
                     "id": "msg-opus-1",
@@ -638,18 +848,19 @@ class TestAnalytics(GovernorTestBase):
                     },
                 }
             },
-            # Duplicate message ID should be deduplicated
+            # Entry from 60 days ago inside the same transcript (must be excluded from 7-day window)
             {
+                "timestamp": "2020-01-01T00:00:00Z",
                 "message": {
-                    "id": "msg-opus-1",
+                    "id": "msg-old-1",
                     "model": "us.anthropic.claude-opus-4-6-v1",
                     "usage": {
-                        "input_tokens": 1_000_000,
-                        "output_tokens": 100_000,
+                        "input_tokens": 9_000_000,
+                        "output_tokens": 9_000_000,
                         "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": 3_000_000,
+                        "cache_read_input_tokens": 0,
                     },
-                }
+                },
             },
             {
                 "message": {
@@ -733,8 +944,8 @@ class TestCliAndInstaller(GovernorTestBase):
             "echo user-pre-write",
         )
 
-        # Registers all 5 hook events + statusLine using bin/cc-hook
-        for event_name in ("SessionStart", "PreToolUse", "PostToolUse", "PreCompact", "Stop"):
+        # Registers all 6 hook events + statusLine using bin/cc-hook
+        for event_name in ("SessionStart", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PreCompact", "Stop"):
             entries = merged_once["hooks"][event_name]
             gov_entries = [e for e in entries if self.cli.is_governor_entry(e)]
             self.assertEqual(len(gov_entries), 1, f"Missing/duplicate governor hook for {event_name}")
@@ -789,22 +1000,39 @@ class TestCliAndInstaller(GovernorTestBase):
         self.assertEqual(cleaned["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "echo keep-me")
 
         # Removing from governor-only settings cleans out empty hooks dict too
-        only_gov, _ = self.cli.merge_settings({}, include_statusline=True)
+        only_gov, _ = self.cli.merge_settings(
+            {"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}},
+            include_statusline=True,
+            apply_profile=self.config["profiles"]["opusplan"],
+            autocompact_pct=65,
+        )
         cleaned_empty = self.cli.remove_from_settings(only_gov)
         self.assertNotIn("hooks", cleaned_empty)
         self.assertNotIn("statusLine", cleaned_empty)
+        self.assertEqual(cleaned_empty["model"], "opusplan")
 
-    def test_build_launch_plan_auto_inherits_and_explicit_bedrock(self) -> None:
-        # In default "auto" mode, does not clobber or force CLAUDE_CODE_USE_BEDROCK
-        # and passes an additive --settings overlay file.
+        # remove_profile=True also strips governor model & profile env while keeping workplace env
+        cleaned_full = self.cli.remove_from_settings(only_gov, remove_profile=True)
+        self.assertNotIn("model", cleaned_full)
+        self.assertEqual(cleaned_full["env"], {"CLAUDE_CODE_USE_BEDROCK": "1"})
+
+    def test_build_launch_plan_auto_inherits_skips_dup_overlay_and_explicit_bedrock(self) -> None:
+        self.assertEqual(self.config["default_profile"], "opusplan")
+
+        empty_settings = self.tmp / "empty-settings.json"
+        # In default "auto" mode, does not clobber or force CLAUDE_CODE_USE_BEDROCK,
+        # omits deprecated ANTHROPIC_SMALL_FAST_MODEL, and passes an additive --settings overlay file.
         with unittest.mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("CLAUDE_CODE_USE_BEDROCK", None)
+            os.environ.pop("ANTHROPIC_SMALL_FAST_MODEL", None)
             env, cmd = self.cli.build_launch_plan(
                 config=self.config,
                 profile_name="opusplan",
                 extra_claude_args=["-p", "summarize repo"],
+                installed_settings_path=empty_settings,
             )
         self.assertNotIn("CLAUDE_CODE_USE_BEDROCK", env)
+        self.assertNotIn("ANTHROPIC_SMALL_FAST_MODEL", env)
         self.assertEqual(env["CLAUDE_CODE_EFFORT_LEVEL"], "medium")
         self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"], "1")
         self.assertEqual(env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "65")
@@ -818,10 +1046,25 @@ class TestCliAndInstaller(GovernorTestBase):
         idx = cmd.index("--max-budget-usd")
         self.assertEqual(cmd[idx + 1], "6.00")
 
+        # When hooks are already installed in ~/.claude/settings.json, skip --settings overlay to avoid duplicate hooks
+        installed_settings = self.tmp / "installed-settings.json"
+        merged_installed, _ = self.cli.merge_settings({}, include_statusline=True)
+        installed_settings.write_text(json.dumps(merged_installed), encoding="utf-8")
+        _, cmd_no_dup = self.cli.build_launch_plan(
+            config=self.config,
+            profile_name="opusplan",
+            installed_settings_path=installed_settings,
+        )
+        self.assertNotIn("--settings", cmd_no_dup)
+
         # When bedrock.enabled is explicitly True, sets CLAUDE_CODE_USE_BEDROCK=1
         cfg_forced = json.loads(json.dumps(self.config))
         cfg_forced["bedrock"]["enabled"] = True
-        env2, _ = self.cli.build_launch_plan(config=cfg_forced, profile_name="opus-lean")
+        env2, _ = self.cli.build_launch_plan(
+            config=cfg_forced,
+            profile_name="opus-lean",
+            installed_settings_path=empty_settings,
+        )
         self.assertEqual(env2["CLAUDE_CODE_USE_BEDROCK"], "1")
 
         # apply_profile writes model + subagent/effort env into settings.json cleanly
@@ -836,6 +1079,44 @@ class TestCliAndInstaller(GovernorTestBase):
         self.assertEqual(merged["env"]["CLAUDE_CODE_USE_BEDROCK"], "1")
         self.assertEqual(merged["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "haiku")
         self.assertEqual(merged["env"]["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"], "1")
+        self.assertNotIn("ANTHROPIC_SMALL_FAST_MODEL", merged["env"])
+
+    def test_plans_handles_null_plans_directory_and_init_repo_writes_permissions_deny(self) -> None:
+        # cmd_plans must not crash when plans_directory is null and no plans exist
+        empty_home = self.tmp / "empty-home"
+        empty_home.mkdir()
+        parser = self.cli.build_parser()
+        args = parser.parse_args(["--config", str(ROOT / "config" / "governor.json"), "plans", "--cwd", str(self.tmp)])
+        with mock.patch("pathlib.Path.home", return_value=empty_home):
+            rc = self.cli.cmd_plans(args)
+        self.assertEqual(rc, 0)
+
+        # init-repo writes native permissions.deny rules into .claude/settings.local.json and preserves existing keys
+        repo = self.tmp / "sample-repo"
+        repo.mkdir()
+        local_settings = repo / ".claude" / "settings.local.json"
+        local_settings.parent.mkdir(parents=True)
+        local_settings.write_text(json.dumps({"permissions": {"deny": ["Read(./.env)"]}}), encoding="utf-8")
+
+        init_args = parser.parse_args(["init-repo", str(repo)])
+        self.assertEqual(self.cli.cmd_init_repo(init_args), 0)
+        data = json.loads(local_settings.read_text(encoding="utf-8"))
+        deny = data["permissions"]["deny"]
+        self.assertIn("Read(./.env)", deny)
+        self.assertIn("Read(./package-lock.json)", deny)
+        self.assertIn("Read(./dist/**)", deny)
+
+    def test_user_config_override_deep_merges_with_defaults(self) -> None:
+        override_path = self.tmp / "user-config.json"
+        override_path.write_text(
+            json.dumps({"plugins": {"cost_guard": {"session_hard_cap_usd": 12.5}}}),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"CC_GOV_USER_CONFIG": str(override_path)}, clear=False):
+            cfg = load_config()
+        self.assertEqual(cfg["plugins"]["cost_guard"]["session_hard_cap_usd"], 12.5)
+        self.assertEqual(cfg["plugins"]["cost_guard"]["max_consecutive_tool_errors"], 5)
+        self.assertEqual(cfg["default_profile"], "opusplan")
 
     def test_has_governor_hooks_installed_detection(self) -> None:
         settings_path = self.tmp / "settings.json"

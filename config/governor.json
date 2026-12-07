@@ -11,7 +11,7 @@
   },
   "plans_directory": null,
   "autocompact_pct": 65,
-  "default_profile": "opus-lean",
+  "default_profile": "opusplan",
   "profiles": {
     "opusplan": {
       "description": "Opus in Plan Mode, Sonnet in execution, subagents forced to Haiku (low effort).",
@@ -104,7 +104,7 @@
       "enabled": true,
       "max_lines": 120,
       "max_chars": 12000,
-      "log_dir": "/tmp/cc-governor-logs",
+      "log_dir": null,
       "wrap_prefixes": [
         "pytest", "python -m pytest", "python3 -m pytest", "uv run pytest",
         "npm test", "npm run test", "pnpm test", "yarn test",
@@ -119,7 +119,8 @@
       "enabled": true,
       "inject_on_session_start": true,
       "emit_precompact_guidance": true,
-      "descriptive_plan_names": true,
+      "descriptive_plan_names": false,
+      "global_plan_max_age_hours": 24,
       "max_recent_files": 12
     },
     "fast_check": {

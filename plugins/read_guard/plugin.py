@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 
 from core.plugin_base import GovernorPlugin, HookResult
@@ -64,8 +65,21 @@ class Plugin(GovernorPlugin):
             cmd = (tool_input.get("command") or "").strip()
             if cmd.startswith("cat "):
                 basenames, _, _ = self._collect_rules()
-                for bn in basenames:
-                    if bn in cmd:
+                try:
+                    tokens = shlex.split(cmd)
+                except ValueError:
+                    tokens = cmd.split()
+                # Inspect only filename arguments of `cat` before any shell control operator
+                args: list[str] = []
+                for tok in tokens[1:]:
+                    if tok in ("|", "&&", "||", ";", ">", ">>", "<"):
+                        break
+                    if tok.startswith("-"):
+                        continue
+                    args.append(tok)
+                for arg in args:
+                    bn = Path(arg).name
+                    if bn in basenames:
                         self.store.record_saving(session_id, self.name, "blocked_cat", 50_000, bn)
                         return HookResult(
                             permission_decision="deny",
@@ -82,10 +96,20 @@ class Plugin(GovernorPlugin):
 
         p = Path(file_path)
         basename = p.name
-        parts = set(p.parts)
-        norm_path = str(p).replace("\\", "/")
+        # Prefer repo-relative path for directory segment matching so ancestor paths
+        # (e.g. /Users/dev/build/my-app/src/main.py) never trigger false positives.
+        cwd = event.get("cwd")
+        check_path = p
+        if cwd:
+            try:
+                check_path = p.resolve().relative_to(Path(cwd).resolve())
+            except Exception:
+                check_path = p
+        parts = set(check_path.parts)
+        norm_path = str(check_path).replace("\\", "/")
         basenames, segments, suffixes = self._collect_rules()
-        has_bounds = tool_input.get("limit") is not None or tool_input.get("offset") is not None
+        # Require explicit `limit` to treat a read as bounded (`offset` alone is unbounded)
+        has_bounds = tool_input.get("limit") is not None
         size_bytes = p.stat().st_size if (p.exists() and p.is_file()) else 0
 
         if basename in basenames:

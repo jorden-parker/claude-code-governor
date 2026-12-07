@@ -24,6 +24,7 @@ EVENT_METHOD_MAP = {
     "SessionStart": "on_session_start",
     "PreToolUse": "on_pre_tool_use",
     "PostToolUse": "on_post_tool_use",
+    "PostToolUseFailure": "on_post_tool_use_failure",
     "PreCompact": "on_pre_compact",
     "Stop": "on_stop",
     "statusLine": "on_status_line",
@@ -89,11 +90,18 @@ def dispatch_event(
         if event_name == "PreToolUse":
             current_event = dict(event)
             updated_input: dict | None = None
+            explicit_decision: str | None = None
             for plugin in plugins:
                 res: HookResult | None = getattr(plugin, method_name)(current_event)
                 if not res:
                     continue
                 stderr_lines.extend(res.stderr_messages)
+                if res.stop_session:
+                    payload = {
+                        "continue": False,
+                        "stopReason": res.stop_reason or "Stopped by cc-gov",
+                    }
+                    return 0, json.dumps(payload) + "\n", "\n".join(stderr_lines) + ("\n" if stderr_lines else "")
                 if res.permission_decision == "deny":
                     payload = {
                         "hookSpecificOutput": {
@@ -106,28 +114,50 @@ def dispatch_event(
                 if res.updated_input is not None:
                     updated_input = res.updated_input
                     current_event["tool_input"] = updated_input
+                    if res.permission_decision:
+                        explicit_decision = res.permission_decision
 
             if updated_input is not None:
-                payload = {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "allow",
-                        "updatedInput": updated_input,
-                    }
+                hook_out: dict = {
+                    "hookEventName": "PreToolUse",
+                    "updatedInput": updated_input,
                 }
+                if explicit_decision:
+                    hook_out["permissionDecision"] = explicit_decision
+                payload = {"hookSpecificOutput": hook_out}
                 return 0, json.dumps(payload) + "\n", "\n".join(stderr_lines) + ("\n" if stderr_lines else "")
             return 0, "", "\n".join(stderr_lines) + ("\n" if stderr_lines else "")
 
-        if event_name == "PostToolUse":
+        if event_name in ("PostToolUse", "PostToolUseFailure"):
             hard_block = False
+            stop_reasons: list[str] = []
+            contexts: list[str] = []
             for plugin in plugins:
                 res = getattr(plugin, method_name)(event)
                 if not res:
                     continue
                 stderr_lines.extend(res.stderr_messages)
+                if res.stop_session:
+                    stop_reasons.append(res.stop_reason or "Stopped by cc-gov")
+                if res.additional_context:
+                    contexts.append(res.additional_context)
                 if res.hard_block:
                     hard_block = True
             stderr_text = "\n".join(stderr_lines) + ("\n" if stderr_lines else "")
+            if stop_reasons:
+                payload = {
+                    "continue": False,
+                    "stopReason": "\n".join(stop_reasons),
+                }
+                return 0, json.dumps(payload) + "\n", stderr_text
+            if contexts:
+                payload = {
+                    "hookSpecificOutput": {
+                        "hookEventName": event_name,
+                        "additionalContext": "\n\n".join(contexts),
+                    }
+                }
+                return 0, json.dumps(payload) + "\n", stderr_text
             return (2 if hard_block else 0), "", stderr_text
 
         if event_name == "SessionStart":

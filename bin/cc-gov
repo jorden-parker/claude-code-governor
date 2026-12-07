@@ -9,7 +9,7 @@ Subcommands:
   plugins     List installed plugins and their status/hooks
   install     Non-destructively merge governor hooks into ~/.claude/settings.json
   uninstall   Cleanly remove only governor entries from ~/.claude/settings.json
-  init-repo   Copy .claudeignore template into a target repository
+  init-repo   Merge native Read deny rules into a target repository's Claude settings
 """
 
 from __future__ import annotations
@@ -19,11 +19,11 @@ import datetime as dt
 import importlib
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,11 +31,21 @@ sys.path.insert(0, str(ROOT))
 
 from core.analytics import build_report  # noqa: E402
 from core.dispatcher import PLUGIN_ORDER  # noqa: E402
-from core.state import CONFIG_PATH, StateStore, load_config  # noqa: E402
+from core.state import CONFIG_PATH, StateStore, get_cache_dir, load_config  # noqa: E402
 from plugins.session_checkpoint.plugin import detect_repo_and_branch, format_checkpoint_brief  # noqa: E402
 
 MARKER = "claude-code-governor"
 HOOK_BIN = str(ROOT / "bin" / "cc-hook")
+PROFILE_ENV_KEYS = (
+    "CLAUDE_CODE_EFFORT_LEVEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+    "CLAUDE_CODE_SUBAGENT_EFFORT",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+)
+GOVERNOR_MODEL_ALIASES = {"opusplan", "opus", "sonnet", "haiku"}
 
 
 # ---------------------------------------------------------------------------
@@ -56,7 +66,7 @@ def write_overlay_settings(
         include_statusline=include_statusline,
         plans_directory=plans_directory if plans_directory is not None else config.get("plans_directory"),
     )[0]
-    overlay_dir = Path(os.environ.get("CC_GOV_CACHE_DIR", str(Path.home() / ".cache" / "claude-code-governor")))
+    overlay_dir = get_cache_dir()
     overlay_dir.mkdir(parents=True, exist_ok=True)
     overlay_path = overlay_dir / "overlay-settings.json"
     overlay_path.write_text(json.dumps(overlay, indent=2) + "\n", encoding="utf-8")
@@ -74,6 +84,7 @@ def build_launch_plan(
     use_overlay: bool = True,
     include_statusline: bool = True,
     extra_claude_args: list[str] | None = None,
+    installed_settings_path: Path | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     profiles = config.get("profiles", {})
     if profile_name not in profiles:
@@ -107,7 +118,8 @@ def build_launch_plan(
     if profile.get("subagent_model_force", True):
         env["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"] = "1"
     env["CLAUDE_CODE_SUBAGENT_EFFORT"] = profile.get("subagent_effort", "low")
-    env["ANTHROPIC_SMALL_FAST_MODEL"] = small_fast_model
+    if small_fast_model and small_fast_model != "haiku" and "ANTHROPIC_DEFAULT_HAIKU_MODEL" not in env:
+        env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = small_fast_model
     autocompact_pct = config.get("autocompact_pct")
     if autocompact_pct and "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE" not in env:
         env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = str(int(autocompact_pct))
@@ -124,11 +136,15 @@ def build_launch_plan(
     env["CC_GOV_SESSION_HARD_CAP_USD"] = f"{hard_cap:.2f}"
 
     cmd = ["claude", "--model", main_model]
-    if use_overlay:
+    # Avoid duplicate hook execution when governor hooks are already installed in ~/.claude/settings.json
+    settings_file = installed_settings_path or Path("~/.claude/settings.json").expanduser()
+    if use_overlay and not has_governor_hooks_installed(settings_file):
         overlay_path = write_overlay_settings(config, include_statusline=include_statusline)
         cmd.extend(["--settings", str(overlay_path)])
     if no_mcp:
-        empty_mcp = Path(tempfile.gettempdir()) / "cc-gov-empty-mcp.json"
+        cache_dir = get_cache_dir()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        empty_mcp = cache_dir / "empty-mcp.json"
         empty_mcp.write_text('{"mcpServers": {}}\n', encoding="utf-8")
         cmd.extend(["--strict-mcp-config", "--mcp-config", str(empty_mcp)])
     elif mcp_config:
@@ -144,8 +160,12 @@ def build_launch_plan(
     return env, cmd
 
 
+def _load_cli_config(args: argparse.Namespace) -> dict:
+    return load_config(Path(args.config) if args.config != str(CONFIG_PATH) else None)
+
+
 def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
-    config = load_config(Path(args.config))
+    config = _load_cli_config(args)
     if args.list_profiles:
         for name, p in config.get("profiles", {}).items():
             tag = " (default)" if name == config.get("default_profile") else ""
@@ -157,7 +177,7 @@ def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
             )
         return 0
 
-    profile_name = args.profile or config.get("default_profile", "opus-lean")
+    profile_name = args.profile or config.get("default_profile", "opusplan")
     env, cmd = build_launch_plan(
         config=config,
         profile_name=profile_name,
@@ -175,7 +195,7 @@ def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
         keys = [
             "CLAUDE_CODE_USE_BEDROCK", "AWS_REGION",
             "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
             "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CODE_SUBAGENT_MODEL",
             "CLAUDE_CODE_SUBAGENT_MODEL_FORCE", "CLAUDE_CODE_SUBAGENT_EFFORT",
             "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
@@ -225,10 +245,12 @@ def merge_settings(
     skipped: list[str] = []
     hooks = updated.setdefault("hooks", {})
 
+    quoted_hook = shlex.quote(HOOK_BIN)
     hook_specs = [
         ("SessionStart", "*"),
-        ("PreToolUse", "Read|Bash"),
+        ("PreToolUse", "*"),
         ("PostToolUse", "*"),
+        ("PostToolUseFailure", "*"),
         ("PreCompact", "*"),
         ("Stop", "*"),
     ]
@@ -237,7 +259,7 @@ def merge_settings(
         current.append(
             {
                 "matcher": matcher,
-                "hooks": [{"type": "command", "command": f"python3 {HOOK_BIN} {event_name}"}],
+                "hooks": [{"type": "command", "command": f"python3 {quoted_hook} {event_name}"}],
             }
         )
         hooks[event_name] = current
@@ -250,7 +272,7 @@ def merge_settings(
         else:
             updated["statusLine"] = {
                 "type": "command",
-                "command": f"python3 {HOOK_BIN} statusLine",
+                "command": f"python3 {quoted_hook} statusLine",
                 "refreshInterval": 5,
             }
 
@@ -271,8 +293,10 @@ def merge_settings(
             "CLAUDE_CODE_EFFORT_LEVEL": apply_profile.get("effort", "medium"),
             "CLAUDE_CODE_SUBAGENT_MODEL": apply_profile["subagent_model"],
             "CLAUDE_CODE_SUBAGENT_EFFORT": apply_profile.get("subagent_effort", "low"),
-            "ANTHROPIC_SMALL_FAST_MODEL": apply_profile.get("small_fast_model", "haiku"),
         }
+        small_fast = apply_profile.get("small_fast_model")
+        if small_fast and small_fast != "haiku":
+            desired_env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = small_fast
         if apply_profile.get("subagent_model_force", True):
             desired_env["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"] = "1"
         if autocompact_pct:
@@ -287,7 +311,7 @@ def merge_settings(
     return updated, skipped
 
 
-def remove_from_settings(existing: dict) -> dict:
+def remove_from_settings(existing: dict, remove_profile: bool = False) -> dict:
     updated = json.loads(json.dumps(existing))
     hooks = updated.get("hooks", {})
     for event_name in list(hooks.keys()):
@@ -300,6 +324,16 @@ def remove_from_settings(existing: dict) -> dict:
     sl = updated.get("statusLine", {})
     if isinstance(sl, dict) and MARKER in str(sl.get("command", "")):
         del updated["statusLine"]
+
+    if remove_profile:
+        if updated.get("model") in GOVERNOR_MODEL_ALIASES:
+            del updated["model"]
+        env_block = updated.get("env")
+        if isinstance(env_block, dict):
+            for k in PROFILE_ENV_KEYS:
+                env_block.pop(k, None)
+            if not env_block:
+                del updated["env"]
     return updated
 
 
@@ -312,7 +346,7 @@ def ensure_executables() -> None:
 
 def cmd_install(args: argparse.Namespace) -> int:
     settings_path = Path(args.settings).expanduser()
-    config = load_config(Path(args.config))
+    config = _load_cli_config(args)
     plans_dir = None if args.no_plans_dir else (args.plans_dir or config.get("plans_directory"))
     profile_obj = None
     if args.apply_profile:
@@ -367,7 +401,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         print(f"No settings file at {settings_path}")
         return 0
     existing = json.loads(settings_path.read_text(encoding="utf-8"))
-    cleaned = remove_from_settings(existing)
+    cleaned = remove_from_settings(existing, remove_profile=args.remove_profile)
     if args.dry_run:
         print(f"# Dry run: would remove governor entries from {settings_path}")
         return 0
@@ -376,6 +410,11 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     shutil.copy2(settings_path, backup)
     settings_path.write_text(json.dumps(cleaned, indent=2) + "\n", encoding="utf-8")
     print(f"Removed claude-code-governor entries from {settings_path} (backup: {backup})")
+    if not args.remove_profile:
+        env_block = cleaned.get("env") or {}
+        remaining = [k for k in PROFILE_ENV_KEYS if k in env_block]
+        if cleaned.get("model") in GOVERNOR_MODEL_ALIASES or remaining:
+            print("Note: profile settings (model/env) were kept; pass --remove-profile to remove them too.")
     return 0
 
 
@@ -383,7 +422,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 # Report, Checkpoint, Plugins, Init-Repo
 # ---------------------------------------------------------------------------
 def cmd_report(args: argparse.Namespace) -> int:
-    config = load_config(Path(args.config))
+    config = _load_cli_config(args)
     projects_dir = Path(args.projects_dir).expanduser()
     store = StateStore()
     try:
@@ -417,7 +456,7 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
 
 
 def cmd_plugins(args: argparse.Namespace) -> int:
-    config = load_config(Path(args.config))
+    config = _load_cli_config(args)
     plugins_cfg = config.get("plugins", {})
     names = list(PLUGIN_ORDER)
     plugins_dir = ROOT / "plugins"
@@ -442,7 +481,7 @@ def cmd_plugins(args: argparse.Namespace) -> int:
 
 
 def cmd_plans(args: argparse.Namespace) -> int:
-    config = load_config(Path(args.config))
+    config = _load_cli_config(args)
     cwd = Path(args.cwd or os.getcwd()).resolve()
     rel_plans = config.get("plans_directory")
     candidates = [Path.home() / ".claude" / "plans"]
@@ -461,7 +500,8 @@ def cmd_plans(args: argparse.Namespace) -> int:
 
     found.sort(key=lambda item: item[0], reverse=True)
     if not found:
-        print(f"No plan files found in {cwd / rel_plans} or ~/.claude/plans.")
+        searched = " or ".join(str(c) for c in candidates)
+        print(f"No plan files found in {searched}.")
         return 0
 
     for mtime, path in found[: args.limit]:
@@ -504,6 +544,11 @@ def cmd_update(args: argparse.Namespace) -> int:
     )
     if pull.returncode != 0:
         print(pull.stderr or pull.stdout or "git pull failed.", file=sys.stderr)
+        print(
+            "Tip: put personal overrides in ~/.config/claude-code-governor/config.json "
+            "instead of editing config/governor.json in-place.",
+            file=sys.stderr,
+        )
         return pull.returncode
 
     after = subprocess.run(
@@ -530,21 +575,26 @@ def cmd_update(args: argparse.Namespace) -> int:
     # If hooks were previously installed in settings.json, refresh them non-destructively;
     # otherwise keep zero-touch mode and refresh the cached overlay if present.
     settings_path = Path(args.settings).expanduser()
-    config = load_config(Path(args.config))
+    config = load_config(Path(args.config) if args.config != str(CONFIG_PATH) else None)
     if has_governor_hooks_installed(settings_path):
         existing = json.loads(settings_path.read_text(encoding="utf-8"))
+        existing_sl = existing.get("statusLine")
+        had_gov_sl = isinstance(existing_sl, dict) and MARKER in str(existing_sl.get("command", ""))
         merged, skipped = merge_settings(
             existing,
-            include_statusline=not args.no_statusline,
+            include_statusline=had_gov_sl and not args.no_statusline,
             plans_directory=config.get("plans_directory"),
             force_overwrite=False,
         )
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = settings_path.with_name(f"settings.json.backup-{stamp}")
+        shutil.copy2(settings_path, backup)
         settings_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
-        print(f"Refreshed governor hooks in {settings_path} (preserved workplace keys).")
+        print(f"Refreshed governor hooks in {settings_path} (backup: {backup}; preserved workplace keys).")
         if skipped:
             print(f"Preserved existing keys: {', '.join(skipped)}")
     else:
-        overlay_dir = Path(os.environ.get("CC_GOV_CACHE_DIR", str(Path.home() / ".cache" / "claude-code-governor")))
+        overlay_dir = get_cache_dir()
         if (overlay_dir / "overlay-settings.json").exists():
             write_overlay_settings(config, include_statusline=not args.no_statusline)
             print("Refreshed runtime overlay-settings.json (zero-touch mode; ~/.claude/settings.json untouched).")
@@ -675,7 +725,7 @@ def generate_bash_completion(parser: argparse.ArgumentParser, config: dict) -> s
 
 def refresh_cached_completions(config: dict) -> Path:
     parser = build_parser()
-    comp_dir = Path(os.environ.get("CC_GOV_CACHE_DIR", str(Path.home() / ".cache" / "claude-code-governor"))) / "completions"
+    comp_dir = get_cache_dir() / "completions"
     comp_dir.mkdir(parents=True, exist_ok=True)
     (comp_dir / "cc-gov.zsh").write_text(generate_zsh_completion(parser, config), encoding="utf-8")
     (comp_dir / "cc-gov.bash").write_text(generate_bash_completion(parser, config), encoding="utf-8")
@@ -683,7 +733,7 @@ def refresh_cached_completions(config: dict) -> Path:
 
 
 def cmd_completion(args: argparse.Namespace) -> int:
-    config = load_config(Path(args.config))
+    config = load_config(Path(args.config) if args.config != str(CONFIG_PATH) else None)
     parser = build_parser()
     if args.shell == "zsh":
         sys.stdout.write(generate_zsh_completion(parser, config))
@@ -692,18 +742,41 @@ def cmd_completion(args: argparse.Namespace) -> int:
     return 0
 
 
+def merge_deny_rules(existing: dict, deny_rules: list[str]) -> tuple[dict, int]:
+    updated = json.loads(json.dumps(existing))
+    perms = updated.setdefault("permissions", {})
+    current = list(perms.get("deny") or [])
+    added = 0
+    for rule in deny_rules:
+        if rule not in current:
+            current.append(rule)
+            added += 1
+    perms["deny"] = current
+    return updated, added
+
+
 def cmd_init_repo(args: argparse.Namespace) -> int:
     target = Path(args.repo).expanduser().resolve()
     if not target.is_dir():
         print(f"Error: {target} is not a directory", file=sys.stderr)
         return 1
-    dst = target / ".claudeignore"
-    src = ROOT / "templates" / ".claudeignore"
+    filename = "settings.json" if args.shared else "settings.local.json"
+    dst = target / ".claude" / filename
+    src = ROOT / "templates" / "permissions-deny.json"
+    template = json.loads(src.read_text(encoding="utf-8"))
+    deny_rules = list(template.get("permissions", {}).get("deny", []))
+
+    existing: dict = {}
     if dst.exists() and not args.force:
-        print(f"Skipping {dst} (already exists; use --force to overwrite)")
-    else:
-        shutil.copy2(src, dst)
-        print(f"Wrote {dst}")
+        try:
+            existing = json.loads(dst.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+
+    merged, added = merge_deny_rules(existing, deny_rules)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    print(f"Updated {dst} (+{added} native Read deny rule(s); total {len(merged['permissions']['deny'])}).")
     print(f"Optional: append {ROOT / 'templates' / 'CLAUDE.governor.md'} to your repo's CLAUDE.md.")
     return 0
 
@@ -748,6 +821,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_un = sub.add_parser("uninstall", help="Remove governor entries from ~/.claude/settings.json")
     p_un.add_argument("--settings", default="~/.claude/settings.json", help="Target settings.json path")
+    p_un.add_argument("--remove-profile", action="store_true", help="Also remove governor model/env profile defaults")
     p_un.add_argument("--dry-run", action="store_true", help="Preview uninstall without writing")
 
     p_plans = sub.add_parser("plans", help="List recent Claude Code plan files")
@@ -761,9 +835,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp = sub.add_parser("completion", help="Print shell autocompletion script (zsh or bash)")
     p_comp.add_argument("shell", choices=["zsh", "bash"], help="Target shell")
 
-    p_repo = sub.add_parser("init-repo", help="Copy .claudeignore template into a repository")
+    p_repo = sub.add_parser("init-repo", help="Merge native Read deny rules into a repository's Claude settings")
     p_repo.add_argument("repo", help="Target repository directory")
-    p_repo.add_argument("--force", action="store_true", help="Overwrite existing .claudeignore")
+    p_repo.add_argument("--shared", action="store_true", help="Write to .claude/settings.json instead of settings.local.json")
+    p_repo.add_argument("--force", action="store_true", help="Replace existing settings file instead of merging")
     return parser
 
 

@@ -10,9 +10,15 @@ NO_STATUSLINE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --apply-profile)
-      APPLY_PROFILE="${2:-opusplan}"
-      INSTALL_HOOKS=1
-      shift 2
+      if [[ $# -lt 2 || "$2" == --* ]]; then
+        APPLY_PROFILE="opusplan"
+        INSTALL_HOOKS=1
+        shift
+      else
+        APPLY_PROFILE="$2"
+        INSTALL_HOOKS=1
+        shift 2
+      fi
       ;;
     --install-hooks)
       INSTALL_HOOKS=1
@@ -23,6 +29,10 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --dir)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --dir requires a path argument" >&2
+        exit 1
+      fi
       INSTALL_DIR="$2"
       shift 2
       ;;
@@ -106,7 +116,7 @@ else
   COMP_LINE=""
 fi
 
-if [[ -n "$COMP_LINE" ]] && ! grep -Fq "cc-gov." "$RC_FILE"; then
+if [[ -n "$COMP_LINE" ]] && ! grep -Fq "cc-gov.${SHELL_NAME}" "$RC_FILE"; then
   {
     echo "$COMP_LINE"
   } >> "$RC_FILE"

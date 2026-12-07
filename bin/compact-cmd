@@ -20,19 +20,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from core.state import StateStore  # noqa: E402
+from core.state import StateStore, get_cache_dir  # noqa: E402
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
 BLANK_RUN_RE = re.compile(r"\n{3,}")
 
 TEST_PASS_LINE_RE = re.compile(
-    r"^\s*(PASS|ok|✓|✔|\.\s*$|test\s+\S+\s+\.\.\.\s+ok|--- PASS:)",
+    r"(?:^\s*(?:PASS|ok|✓|✔|\.\s*$|test\s+\S+\s+\.\.\.\s+ok|--- PASS:)|\bPASSED\b(?:\s*\[\s*\d+%\s*\])?\s*$)",
     re.IGNORECASE,
 )
 TEST_IMPORTANT_RE = re.compile(
-    r"(FAIL|ERROR|AssertionError|Traceback|Exception|panic:|expected|received|^\s*E\s+|short test summary|===+)",
+    r"(FAIL|ERROR|AssertionError|Traceback|Exception|panic:|expected|received|^\s*E\s+|short test summary|===+\s*(?:FAILURES|ERRORS|short test summary))",
     re.IGNORECASE,
 )
+MAX_RETAINED_LOGS = 50
 
 
 def strip_ansi(text: str) -> str:
@@ -92,10 +93,18 @@ def detect_mode(cmd: str) -> str:
 
 
 def save_full_log(raw: str, cmd: str, log_dir: str) -> str:
-    Path(log_dir).mkdir(parents=True, exist_ok=True)
+    log_path = Path(log_dir)
+    log_path.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha1(f"{time.time()}-{cmd}".encode("utf-8")).hexdigest()[:10]
-    path = Path(log_dir) / f"cmd-{digest}.log"
+    path = log_path / f"cmd-{digest}.log"
     path.write_text(raw, encoding="utf-8", errors="replace")
+    # Retain only the newest MAX_RETAINED_LOGS files so the log dir stays bounded.
+    try:
+        logs = sorted(log_path.glob("cmd-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in logs[MAX_RETAINED_LOGS:]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
     return str(path)
 
 
@@ -105,7 +114,7 @@ def compress_text(
     mode: str | None = None,
     max_lines: int = 120,
     max_chars: int = 12000,
-    log_dir: str = "/tmp/cc-governor-logs",
+    log_dir: str | None = None,
 ) -> tuple[str, int]:
     cleaned = strip_ansi(raw)
     lines = cleaned.splitlines()
@@ -125,7 +134,8 @@ def compress_text(
 
     saved_bytes = max(0, len(raw.encode("utf-8", errors="replace")) - len(result.encode("utf-8", errors="replace")))
     if omitted > 0 or char_truncated:
-        log_path = save_full_log(cleaned, cmd, log_dir)
+        target_log_dir = log_dir or str(get_cache_dir() / "logs")
+        log_path = save_full_log(cleaned, cmd, target_log_dir)
         result += (
             f"\n[cc-gov: compressed {len(lines)} lines ({len(cleaned)} chars) -> "
             f"full output saved to {log_path} (use Read with offset/limit if needed)]"
@@ -139,7 +149,7 @@ def main() -> int:
     parser.add_argument("--session-id", default=os.environ.get("CLAUDE_SESSION_ID", "default"))
     parser.add_argument("--max-lines", type=int, default=int(os.environ.get("CC_GOV_MAX_LINES", "120")))
     parser.add_argument("--max-chars", type=int, default=int(os.environ.get("CC_GOV_MAX_CHARS", "12000")))
-    parser.add_argument("--log-dir", default=os.environ.get("CC_GOV_LOG_DIR", "/tmp/cc-governor-logs"))
+    parser.add_argument("--log-dir", default=os.environ.get("CC_GOV_LOG_DIR", str(get_cache_dir() / "logs")))
     parser.add_argument("command", help="Shell command string to execute")
     args = parser.parse_args()
 

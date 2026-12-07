@@ -17,7 +17,7 @@ class HookResult:
     permission_reason: str | None = None
     updated_input: dict[str, Any] | None = None
 
-    # SessionStart (injected via hookSpecificOutput.additionalContext)
+    # SessionStart / PostToolUse / PostToolUseFailure (hookSpecificOutput.additionalContext)
     additional_context: str | None = None
 
     # PreCompact (plain text stdout appended as compaction guidance)
@@ -26,7 +26,11 @@ class HookResult:
     # Stop (decision: "block" + reason)
     stop_block_reason: str | None = None
 
-    # PostToolUse / general warnings or hard block (exit code 2)
+    # Universal hard halt (emits {"continue": false, "stopReason": ...} with exit 0)
+    stop_session: bool = False
+    stop_reason: str | None = None
+
+    # General warnings or legacy exit-code-2 block
     stderr_messages: list[str] = field(default_factory=list)
     hard_block: bool = False
 
@@ -53,6 +57,9 @@ class GovernorPlugin:
         return None
 
     def on_post_tool_use(self, event: dict) -> HookResult | None:
+        return None
+
+    def on_post_tool_use_failure(self, event: dict) -> HookResult | None:
         return None
 
     def on_pre_compact(self, event: dict) -> HookResult | None:

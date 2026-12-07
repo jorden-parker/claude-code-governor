@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from core.plugin_base import GovernorPlugin, HookResult
-from core.state import classify_model_tier, env_float
+from core.state import calculate_usage_cost, classify_model_tier, env_float
 
 RESET = "\033[0m"
 DIM = "\033[2m"
@@ -65,12 +65,7 @@ def compute_transcript_cost(transcript_path: str, pricing: dict) -> tuple[float,
         totals["cache_read"] += cr
         totals["turns"] += 1
 
-        total_usd += (
-            inp * rates.get("input", 5.0)
-            + out * rates.get("output", 25.0)
-            + cw * rates.get("cache_write", 6.25)
-            + cr * rates.get("cache_read", 0.5)
-        ) / 1_000_000.0
+        total_usd += calculate_usage_cost(usage, rates)
     return total_usd, totals
 
 
@@ -93,70 +88,119 @@ def progress_bar(pct: float, width: int = 10) -> str:
 class Plugin(GovernorPlugin):
     name = "cost_guard"
     description = "Enforces session/daily USD caps, stops retry loops, and renders cost/context statusLine."
-    hooks = ("PostToolUse", "statusLine")
+    hooks = ("PreToolUse", "PostToolUse", "PostToolUseFailure", "statusLine")
 
-    def on_post_tool_use(self, event: dict) -> HookResult | None:
-        session_id = event.get("session_id") or os.environ.get("CLAUDE_SESSION_ID") or "default"
-        max_errors = int(self.cfg.get("max_consecutive_tool_errors", 5))
-        streak = self.store.update_error_streak(session_id, is_tool_error(event))
-        if max_errors > 0 and streak >= max_errors:
-            return HookResult(
-                hard_block=True,
-                stderr_messages=[
-                    f"[cc-gov:cost_guard] CIRCUIT BREAKER: {streak} consecutive failing tool calls. "
-                    "Stopping to avoid burning tokens in a retry loop. Inspect the root cause or set CC_GOV_BYPASS=1."
-                ],
-            )
-
-        # Prefer Claude Code's authoritative cost reported via statusLine when fresh;
-        # fall back to JSONL transcript estimation otherwise.
-        auth_usd = self.store.get_authoritative_cost(session_id)
-        if auth_usd is not None:
-            session_usd = auth_usd
-        else:
-            transcript_path = event.get("transcript_path") or ""
-            if not transcript_path:
-                return None
-            pricing = self.full_config.get("pricing_per_million_usd", {})
-            session_usd, _ = compute_transcript_cost(transcript_path, pricing)
-
-        daily_usd = self.store.record_spend(session_id, session_usd)
-
+    def _caps(self) -> tuple[float, float, float, float]:
         session_warn = env_float("CC_GOV_SESSION_WARN_USD", float(self.cfg.get("session_warn_usd", 3.0)))
         session_hard = env_float("CC_GOV_SESSION_HARD_CAP_USD", float(self.cfg.get("session_hard_cap_usd", 8.0)))
         daily_warn = float(self.cfg.get("daily_warn_usd", 20.0))
         daily_hard = float(self.cfg.get("daily_hard_cap_usd", 50.0))
+        return session_warn, session_hard, daily_warn, daily_hard
+
+    def _resolve_session_usd(self, session_id: str, event: dict, use_cached_fallback: bool = False) -> float | None:
+        # Prefer Claude Code's authoritative cost reported via statusLine when fresh;
+        # fall back to cached session spend or JSONL transcript estimation otherwise.
+        auth_usd = self.store.get_authoritative_cost(session_id)
+        if auth_usd is not None:
+            return auth_usd
+        transcript_path = event.get("transcript_path") or ""
+        if transcript_path:
+            pricing = self.full_config.get("pricing_per_million_usd", {})
+            session_usd, _ = compute_transcript_cost(transcript_path, pricing)
+            return session_usd
+        if use_cached_fallback:
+            meta = self.store.get_session_meta(session_id)
+            return float(meta.get("last_usd") or 0.0)
+        return None
+
+    def _check_spend(
+        self,
+        session_id: str,
+        session_usd: float,
+        daily_usd: float,
+        emit_warnings: bool = True,
+    ) -> HookResult | None:
+        session_warn, session_hard, daily_warn, daily_hard = self._caps()
 
         if session_hard > 0 and session_usd >= session_hard:
             return HookResult(
-                hard_block=True,
-                stderr_messages=[
+                stop_session=True,
+                stop_reason=(
                     f"[cc-gov:cost_guard] SESSION CAP REACHED: ${session_usd:.2f} / ${session_hard:.2f}. "
                     "Run /clear or /compact, or restart with --budget <usd> / CC_GOV_BYPASS=1."
-                ],
+                ),
             )
         if daily_hard > 0 and daily_usd >= daily_hard:
             return HookResult(
-                hard_block=True,
-                stderr_messages=[
+                stop_session=True,
+                stop_reason=(
                     f"[cc-gov:cost_guard] DAILY CAP REACHED: ${daily_usd:.2f} / ${daily_hard:.2f}. "
                     "Set CC_GOV_BYPASS=1 to override."
-                ],
+                ),
             )
-        if session_warn > 0 and session_usd >= session_warn:
+        if not emit_warnings:
+            return None
+        if session_warn > 0 and session_usd >= session_warn and self.store.mark_warned(session_id, "session"):
             return HookResult(
-                stderr_messages=[
+                additional_context=(
                     f"[cc-gov:cost_guard] Budget notice: session ${session_usd:.2f} / ${session_hard:.2f} "
-                    f"(today: ${daily_usd:.2f}). Consider /compact or /clear soon."
-                ]
+                    f"(today: ${daily_usd:.2f}). Wrap up or run /compact or /clear soon."
+                )
             )
-        if daily_warn > 0 and daily_usd >= daily_warn:
+        if daily_warn > 0 and daily_usd >= daily_warn and self.store.mark_warned(session_id, "daily"):
             return HookResult(
-                stderr_messages=[
+                additional_context=(
                     f"[cc-gov:cost_guard] Daily budget notice: ${daily_usd:.2f} / ${daily_hard:.2f} today."
-                ]
+                )
             )
         return None
+
+    def on_pre_tool_use(self, event: dict) -> HookResult | None:
+        session_id = event.get("session_id") or os.environ.get("CLAUDE_SESSION_ID") or "default"
+        max_errors = int(self.cfg.get("max_consecutive_tool_errors", 5))
+        meta = self.store.get_session_meta(session_id)
+        streak = int(meta.get("error_streak") or 0)
+        if max_errors > 0 and streak >= max_errors:
+            return HookResult(
+                stop_session=True,
+                stop_reason=(
+                    f"[cc-gov:cost_guard] CIRCUIT BREAKER: {streak} consecutive failing tool calls. "
+                    "Stopping to avoid burning tokens in a retry loop. Inspect the root cause or set CC_GOV_BYPASS=1."
+                ),
+            )
+
+        session_usd = self._resolve_session_usd(session_id, event, use_cached_fallback=True)
+        if session_usd is None:
+            return None
+        daily_usd = max(self.store.get_daily_spend(), session_usd)
+        return self._check_spend(session_id, session_usd, daily_usd, emit_warnings=False)
+
+    def _handle_post_tool(self, event: dict, forced_error: bool = False) -> HookResult | None:
+        session_id = event.get("session_id") or os.environ.get("CLAUDE_SESSION_ID") or "default"
+        max_errors = int(self.cfg.get("max_consecutive_tool_errors", 5))
+        failed = forced_error or is_tool_error(event)
+        streak = self.store.update_error_streak(session_id, failed)
+        if max_errors > 0 and streak >= max_errors:
+            return HookResult(
+                stop_session=True,
+                stop_reason=(
+                    f"[cc-gov:cost_guard] CIRCUIT BREAKER: {streak} consecutive failing tool calls. "
+                    "Stopping to avoid burning tokens in a retry loop. Inspect the root cause or set CC_GOV_BYPASS=1."
+                ),
+            )
+
+        session_usd = self._resolve_session_usd(session_id, event, use_cached_fallback=False)
+        if session_usd is None:
+            return None
+
+        daily_usd = self.store.record_spend(session_id, session_usd)
+        return self._check_spend(session_id, session_usd, daily_usd, emit_warnings=True)
+
+    def on_post_tool_use(self, event: dict) -> HookResult | None:
+        return self._handle_post_tool(event, forced_error=False)
+
+    def on_post_tool_use_failure(self, event: dict) -> HookResult | None:
+        return self._handle_post_tool(event, forced_error=True)
 
     def on_status_line(self, event: dict) -> HookResult | None:
         model_info = event.get("model") or {}

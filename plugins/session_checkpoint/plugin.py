@@ -3,10 +3,26 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
+import time
 from pathlib import Path
 
 from core.plugin_base import GovernorPlugin, HookResult
+
+
+def unwrap_compact_cmd(cmd: str) -> str:
+    """If `cmd` was wrapped through bin/compact-cmd, return the original command string."""
+    stripped = (cmd or "").strip()
+    if "compact-cmd" not in stripped:
+        return stripped
+    try:
+        tokens = shlex.split(stripped)
+        if tokens and "compact-cmd" in Path(tokens[0]).name and len(tokens) >= 2:
+            return tokens[-1].strip()
+    except ValueError:
+        pass
+    return stripped
 
 
 def detect_repo_and_branch(cwd: str) -> tuple[str, str]:
@@ -33,19 +49,30 @@ def detect_repo_and_branch(cwd: str) -> tuple[str, str]:
     return f"{Path(target).resolve()}::default", "default"
 
 
-def find_latest_plan(cwd: str, plans_directory: str) -> str | None:
-    if not plans_directory:
-        return None
-    plans_dir = Path(cwd or os.getcwd()) / plans_directory
-    if not plans_dir.is_dir():
-        return None
-    mds = sorted(plans_dir.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not mds:
-        return None
-    try:
-        return str(mds[0].relative_to(Path(cwd or os.getcwd()).resolve()))
-    except Exception:
-        return str(mds[0])
+def find_latest_plan(
+    cwd: str,
+    plans_directory: str | None,
+    global_plans_dir: Path | None = None,
+    global_max_age_hours: float = 24.0,
+) -> str | None:
+    if plans_directory:
+        plans_dir = Path(cwd or os.getcwd()) / plans_directory
+        if plans_dir.is_dir():
+            mds = sorted(plans_dir.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if mds:
+                try:
+                    return str(mds[0].relative_to(Path(cwd or os.getcwd()).resolve()))
+                except Exception:
+                    return str(mds[0])
+
+    global_dir = global_plans_dir if global_plans_dir is not None else (Path.home() / ".claude" / "plans")
+    if global_dir.is_dir():
+        cutoff = time.time() - max(0.0, global_max_age_hours) * 3600.0
+        recent = [p for p in global_dir.glob("*.md") if p.stat().st_mtime >= cutoff]
+        if recent:
+            recent.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return str(recent[0])
+    return None
 
 
 def format_checkpoint_brief(cp: dict, latest_plan: str | None = None) -> str:
@@ -67,7 +94,7 @@ def format_checkpoint_brief(cp: dict, latest_plan: str | None = None) -> str:
 class Plugin(GovernorPlugin):
     name = "session_checkpoint"
     description = "Tracks edited files, test outcomes, and branch progress across /compact and /clear."
-    hooks = ("SessionStart", "PostToolUse", "PreCompact")
+    hooks = ("SessionStart", "PostToolUse", "PostToolUseFailure", "PreCompact")
 
     def on_session_start(self, event: dict) -> HookResult | None:
         if not self.cfg.get("inject_on_session_start", True):
@@ -75,20 +102,43 @@ class Plugin(GovernorPlugin):
         cwd = event.get("cwd") or os.getcwd()
         repo_key, branch = detect_repo_and_branch(cwd)
         cp = self.store.get_checkpoint(repo_key) or {"branch": branch}
-        latest_plan = find_latest_plan(cwd, self.full_config.get("plans_directory") or "")
+        max_age_h = float(self.cfg.get("global_plan_max_age_hours", 24.0))
+        latest_plan = find_latest_plan(
+            cwd,
+            self.full_config.get("plans_directory"),
+            global_max_age_hours=max_age_h,
+        )
 
         parts: list[str] = []
         if cp.get("goal") or cp.get("notes") or cp.get("files") or cp.get("last_test") or latest_plan:
             parts.append(format_checkpoint_brief(cp, latest_plan=latest_plan))
-        if self.cfg.get("descriptive_plan_names", True):
+        if self.cfg.get("descriptive_plan_names", False):
             parts.append(
-                "[cc-gov] Plan files: when creating a plan file in plan mode, name it descriptively "
-                "based on the task using kebab-case (e.g., add-user-auth.md, refactor-session-manager.md) "
-                "rather than generic or random names."
+                "[cc-gov] Plan files: when creating a plan file outside built-in plan mode, name it descriptively "
+                "based on the task using kebab-case (e.g., add-user-auth.md, refactor-session-manager.md)."
             )
         if not parts:
             return None
         return HookResult(additional_context="\n\n".join(parts))
+
+    def _record_test_outcome(self, event: dict, forced_fail: bool = False) -> None:
+        tool_input = event.get("tool_input") or {}
+        raw_cmd = (tool_input.get("command") or "").strip()
+        cmd = unwrap_compact_cmd(raw_cmd)
+        lowered = cmd.lower()
+        is_test = any(tok in lowered for tok in ("pytest", "jest", "vitest", "npm test", "cargo test", "go test", "playwright"))
+        if not is_test:
+            return
+        resp = event.get("tool_response") or {}
+        failed = (
+            forced_fail
+            or (isinstance(resp, dict) and (resp.get("is_error") is True or resp.get("exitCode") not in (None, 0) or resp.get("exit_code") not in (None, 0)))
+            or event.get("is_error") is True
+        )
+        status = "FAIL" if failed else "PASS"
+        cwd = event.get("cwd") or os.getcwd()
+        repo_key, branch = detect_repo_and_branch(cwd)
+        self.store.upsert_checkpoint(repo_key, branch=branch, last_test=f"{status}: {cmd[:100]}")
 
     def on_post_tool_use(self, event: dict) -> HookResult | None:
         tool_name = event.get("tool_name", "")
@@ -116,18 +166,12 @@ class Plugin(GovernorPlugin):
             return None
 
         if tool_name == "Bash":
-            cmd = (tool_input.get("command") or "").strip()
-            lowered = cmd.lower()
-            is_test = any(tok in lowered for tok in ("pytest", "jest", "vitest", "npm test", "cargo test", "go test", "playwright"))
-            if is_test:
-                resp = event.get("tool_response") or {}
-                failed = (
-                    (isinstance(resp, dict) and (resp.get("is_error") is True or resp.get("exitCode") not in (None, 0) or resp.get("exit_code") not in (None, 0)))
-                    or event.get("is_error") is True
-                )
-                status = "FAIL" if failed else "PASS"
-                repo_key, branch = detect_repo_and_branch(cwd)
-                self.store.upsert_checkpoint(repo_key, branch=branch, last_test=f"{status}: {cmd[:100]}")
+            self._record_test_outcome(event, forced_fail=False)
+        return None
+
+    def on_post_tool_use_failure(self, event: dict) -> HookResult | None:
+        if event.get("tool_name") == "Bash":
+            self._record_test_outcome(event, forced_fail=True)
         return None
 
     def on_pre_compact(self, event: dict) -> HookResult | None:

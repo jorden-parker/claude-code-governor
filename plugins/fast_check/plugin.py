@@ -26,6 +26,7 @@ class Plugin(GovernorPlugin):
 
         cmds_by_ext: dict[str, list[str]] = self.cfg.get("commands_by_ext", {})
         timeout_s = float(self.cfg.get("timeout_seconds", 8))
+        run_cwd = event.get("cwd") or None
         failures: list[str] = []
 
         for fp in edited_files:
@@ -41,6 +42,7 @@ class Plugin(GovernorPlugin):
             try:
                 proc = subprocess.run(
                     cmd,
+                    cwd=run_cwd,
                     capture_output=True,
                     text=True,
                     timeout=timeout_s,
