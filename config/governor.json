@@ -119,6 +119,7 @@
       "enabled": true,
       "inject_on_session_start": true,
       "emit_precompact_guidance": true,
+      "descriptive_plan_names": true,
       "max_recent_files": 12
     },
     "fast_check": {

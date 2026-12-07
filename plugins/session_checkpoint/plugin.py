@@ -76,9 +76,19 @@ class Plugin(GovernorPlugin):
         repo_key, branch = detect_repo_and_branch(cwd)
         cp = self.store.get_checkpoint(repo_key) or {"branch": branch}
         latest_plan = find_latest_plan(cwd, self.full_config.get("plans_directory") or "")
-        if not (cp.get("goal") or cp.get("notes") or cp.get("files") or cp.get("last_test") or latest_plan):
+
+        parts: list[str] = []
+        if cp.get("goal") or cp.get("notes") or cp.get("files") or cp.get("last_test") or latest_plan:
+            parts.append(format_checkpoint_brief(cp, latest_plan=latest_plan))
+        if self.cfg.get("descriptive_plan_names", True):
+            parts.append(
+                "[cc-gov] Plan files: when creating a plan file in plan mode, name it descriptively "
+                "based on the task using kebab-case (e.g., add-user-auth.md, refactor-session-manager.md) "
+                "rather than generic or random names."
+            )
+        if not parts:
             return None
-        return HookResult(additional_context=format_checkpoint_brief(cp, latest_plan=latest_plan))
+        return HookResult(additional_context="\n\n".join(parts))
 
     def on_post_tool_use(self, event: dict) -> HookResult | None:
         tool_name = event.get("tool_name", "")
