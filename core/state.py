@@ -65,6 +65,8 @@ class StateStore:
                 turn_count INTEGER NOT NULL DEFAULT 0,
                 error_streak INTEGER NOT NULL DEFAULT 0,
                 last_usd REAL NOT NULL DEFAULT 0.0,
+                authoritative_usd REAL,
+                authoritative_at REAL NOT NULL DEFAULT 0.0,
                 updated_at REAL NOT NULL
             );
 
@@ -123,6 +125,12 @@ class StateStore:
             CREATE INDEX IF NOT EXISTS idx_savings_day ON savings_events(day);
             """
         )
+        # Lightweight forward-compatible migration for existing SQLite DBs
+        cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(session_meta)").fetchall()}
+        if "authoritative_usd" not in cols:
+            self.conn.execute("ALTER TABLE session_meta ADD COLUMN authoritative_usd REAL")
+        if "authoritative_at" not in cols:
+            self.conn.execute("ALTER TABLE session_meta ADD COLUMN authoritative_at REAL NOT NULL DEFAULT 0.0")
         self.conn.commit()
 
     def close(self) -> None:
@@ -134,8 +142,42 @@ class StateStore:
             "SELECT * FROM session_meta WHERE session_id = ?", (session_id,)
         ).fetchone()
         if not row:
-            return {"session_id": session_id, "turn_count": 0, "error_streak": 0, "last_usd": 0.0}
+            return {
+                "session_id": session_id,
+                "turn_count": 0,
+                "error_streak": 0,
+                "last_usd": 0.0,
+                "authoritative_usd": None,
+                "authoritative_at": 0.0,
+            }
         return dict(row)
+
+    def record_authoritative_cost(self, session_id: str, total_usd: float) -> None:
+        now = time.time()
+        self.conn.execute(
+            """
+            INSERT INTO session_meta(
+                session_id, turn_count, error_streak, last_usd, authoritative_usd, authoritative_at, updated_at
+            ) VALUES (?, 0, 0, ?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                last_usd = excluded.last_usd,
+                authoritative_usd = excluded.authoritative_usd,
+                authoritative_at = excluded.authoritative_at,
+                updated_at = excluded.updated_at
+            """,
+            (session_id, total_usd, total_usd, now, now),
+        )
+        self.conn.commit()
+
+    def get_authoritative_cost(self, session_id: str, max_age_seconds: float = 120.0) -> float | None:
+        meta = self.get_session_meta(session_id)
+        val = meta.get("authoritative_usd")
+        ts = float(meta.get("authoritative_at") or 0.0)
+        if val is None:
+            return None
+        if (time.time() - ts) > max_age_seconds:
+            return None
+        return float(val)
 
     def increment_turn(self, session_id: str) -> int:
         now = time.time()

@@ -24,8 +24,11 @@ def compute_transcript_cost(transcript_path: str, pricing: dict) -> tuple[float,
     if not path.exists():
         return 0.0, totals
 
-    seen_ids: set[str] = set()
-    total_usd = 0.0
+    # Deduplicate streaming chunks by message id / requestId, keeping the final
+    # (most complete) usage record for each API response.
+    records_by_key: dict[str, tuple[str, dict]] = {}
+    anonymous_records: list[tuple[str, dict]] = []
+
     with path.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             line = line.strip()
@@ -39,31 +42,35 @@ def compute_transcript_cost(transcript_path: str, pricing: dict) -> tuple[float,
             usage = msg.get("usage")
             if not isinstance(usage, dict):
                 continue
-            msg_id = msg.get("id") or entry.get("uuid")
-            if msg_id:
-                if msg_id in seen_ids:
-                    continue
-                seen_ids.add(msg_id)
 
-            tier = classify_model_tier(msg.get("model") or entry.get("model") or "opus")
-            rates = pricing.get(tier, pricing.get("opus", {}))
-            inp = int(usage.get("input_tokens", 0) or 0)
-            out = int(usage.get("output_tokens", 0) or 0)
-            cw = int(usage.get("cache_creation_input_tokens", 0) or 0)
-            cr = int(usage.get("cache_read_input_tokens", 0) or 0)
+            model_id = msg.get("model") or entry.get("model") or "opus"
+            dedup_key = msg.get("id") or entry.get("requestId") or entry.get("uuid")
+            if dedup_key:
+                records_by_key[str(dedup_key)] = (model_id, usage)
+            else:
+                anonymous_records.append((model_id, usage))
 
-            totals["input"] += inp
-            totals["output"] += out
-            totals["cache_write"] += cw
-            totals["cache_read"] += cr
-            totals["turns"] += 1
+    total_usd = 0.0
+    for model_id, usage in list(records_by_key.values()) + anonymous_records:
+        tier = classify_model_tier(model_id)
+        rates = pricing.get(tier, pricing.get("opus", {}))
+        inp = int(usage.get("input_tokens", 0) or 0)
+        out = int(usage.get("output_tokens", 0) or 0)
+        cw = int(usage.get("cache_creation_input_tokens", 0) or 0)
+        cr = int(usage.get("cache_read_input_tokens", 0) or 0)
 
-            total_usd += (
-                inp * rates.get("input", 15.0)
-                + out * rates.get("output", 75.0)
-                + cw * rates.get("cache_write", 18.75)
-                + cr * rates.get("cache_read", 1.5)
-            ) / 1_000_000.0
+        totals["input"] += inp
+        totals["output"] += out
+        totals["cache_write"] += cw
+        totals["cache_read"] += cr
+        totals["turns"] += 1
+
+        total_usd += (
+            inp * rates.get("input", 5.0)
+            + out * rates.get("output", 25.0)
+            + cw * rates.get("cache_write", 6.25)
+            + cr * rates.get("cache_read", 0.5)
+        ) / 1_000_000.0
     return total_usd, totals
 
 
@@ -101,12 +108,18 @@ class Plugin(GovernorPlugin):
                 ],
             )
 
-        transcript_path = event.get("transcript_path") or ""
-        if not transcript_path:
-            return None
+        # Prefer Claude Code's authoritative cost reported via statusLine when fresh;
+        # fall back to JSONL transcript estimation otherwise.
+        auth_usd = self.store.get_authoritative_cost(session_id)
+        if auth_usd is not None:
+            session_usd = auth_usd
+        else:
+            transcript_path = event.get("transcript_path") or ""
+            if not transcript_path:
+                return None
+            pricing = self.full_config.get("pricing_per_million_usd", {})
+            session_usd, _ = compute_transcript_cost(transcript_path, pricing)
 
-        pricing = self.full_config.get("pricing_per_million_usd", {})
-        session_usd, _ = compute_transcript_cost(transcript_path, pricing)
         daily_usd = self.store.record_spend(session_id, session_usd)
 
         session_warn = env_float("CC_GOV_SESSION_WARN_USD", float(self.cfg.get("session_warn_usd", 3.0)))
@@ -151,6 +164,9 @@ class Plugin(GovernorPlugin):
         effort_info = event.get("effort") or {}
         effort = effort_info.get("level") or os.environ.get("CLAUDE_CODE_EFFORT_LEVEL") or "med"
         total_cost = float((event.get("cost") or {}).get("total_cost_usd", 0.0) or 0.0)
+        session_id = event.get("session_id") or os.environ.get("CLAUDE_SESSION_ID")
+        if session_id and "cost" in event:
+            self.store.record_authoritative_cost(session_id, total_cost)
         used_pct = float((event.get("context_window") or {}).get("used_percentage", 0.0) or 0.0)
 
         hard_cap = env_float("CC_GOV_SESSION_HARD_CAP_USD", float(self.cfg.get("session_hard_cap_usd", 8.0)))

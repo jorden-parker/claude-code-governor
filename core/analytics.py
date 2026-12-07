@@ -67,10 +67,10 @@ def analyze_claude_transcripts(
                     bucket["cache_read"] += cr
                     bucket["turns"] += 1
                     bucket["usd"] += (
-                        inp * rates.get("input", 15.0)
-                        + out * rates.get("output", 75.0)
-                        + cw * rates.get("cache_write", 18.75)
-                        + cr * rates.get("cache_read", 1.5)
+                        inp * rates.get("input", 5.0)
+                        + out * rates.get("output", 25.0)
+                        + cw * rates.get("cache_write", 6.25)
+                        + cr * rates.get("cache_read", 0.5)
                     ) / 1_000_000.0
             if had_usage:
                 session_count += 1

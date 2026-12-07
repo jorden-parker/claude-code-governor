@@ -107,6 +107,9 @@ def build_launch_plan(
         env["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"] = "1"
     env["CLAUDE_CODE_SUBAGENT_EFFORT"] = profile.get("subagent_effort", "low")
     env["ANTHROPIC_SMALL_FAST_MODEL"] = small_fast_model
+    autocompact_pct = config.get("autocompact_pct")
+    if autocompact_pct and "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE" not in env:
+        env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = str(int(autocompact_pct))
 
     cost_cfg = config.get("plugins", {}).get("cost_guard", {})
     hard_cap = budget_override if budget_override is not None else profile.get(
@@ -174,6 +177,7 @@ def cmd_launch(args: argparse.Namespace, extra: list[str]) -> int:
             "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
             "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CODE_SUBAGENT_MODEL",
             "CLAUDE_CODE_SUBAGENT_MODEL_FORCE", "CLAUDE_CODE_SUBAGENT_EFFORT",
+            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
             "CC_GOV_PROFILE", "CC_GOV_SESSION_WARN_USD", "CC_GOV_SESSION_HARD_CAP_USD",
         ]
         print("# Resolved Environment:")
@@ -207,6 +211,7 @@ def merge_settings(
     include_statusline: bool = True,
     plans_directory: str | None = None,
     apply_profile: dict | None = None,
+    autocompact_pct: int | None = None,
     force_overwrite: bool = False,
 ) -> tuple[dict, list[str]]:
     """
@@ -269,6 +274,8 @@ def merge_settings(
         }
         if apply_profile.get("subagent_model_force", True):
             desired_env["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"] = "1"
+        if autocompact_pct:
+            desired_env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = str(int(autocompact_pct))
 
         for k, v in desired_env.items():
             if k in env_block and env_block[k] != v and not force_overwrite:
@@ -320,6 +327,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         include_statusline=not args.no_statusline,
         plans_directory=plans_dir,
         apply_profile=profile_obj,
+        autocompact_pct=config.get("autocompact_pct"),
         force_overwrite=args.force,
     )
 

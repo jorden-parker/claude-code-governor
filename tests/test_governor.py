@@ -315,7 +315,7 @@ class TestCostGuard(GovernorTestBase):
         return tp
 
     def test_posttooluse_hard_cap(self) -> None:
-        # 10,000 output tokens on Opus @ $75/M = $0.75
+        # 10,000 output tokens on Opus @ $25/M + 1,000 input @ $5/M = $0.255
         tp = self._write_transcript(
             [
                 {
@@ -343,8 +343,8 @@ class TestCostGuard(GovernorTestBase):
             )
             self.assertEqual(code, 0)
 
-        # Over hard cap ($0.50) -> exit 2
-        with mock.patch.dict(os.environ, {"CC_GOV_SESSION_HARD_CAP_USD": "0.50", "CC_GOV_SESSION_WARN_USD": "0.25"}):
+        # Over hard cap ($0.20) -> exit 2
+        with mock.patch.dict(os.environ, {"CC_GOV_SESSION_HARD_CAP_USD": "0.20", "CC_GOV_SESSION_WARN_USD": "0.10"}):
             code, _, stderr = dispatch_event(
                 "PostToolUse",
                 {"session_id": "s-cost-over", "tool_name": "Read", "transcript_path": str(tp)},
@@ -353,6 +353,66 @@ class TestCostGuard(GovernorTestBase):
             )
             self.assertEqual(code, 2)
             self.assertIn("SESSION CAP REACHED", stderr)
+
+    def test_authoritative_cost_from_statusline_overrides_transcript_estimate(self) -> None:
+        # Transcript would estimate >$6, but Claude Code statusLine reports $1.99
+        tp = self._write_transcript(
+            [
+                {
+                    "message": {
+                        "id": "m-big",
+                        "model": "claude-opus-4-6",
+                        "usage": {
+                            "input_tokens": 0,
+                            "output_tokens": 300_000,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                        },
+                    }
+                }
+            ]
+        )
+        dispatch_event(
+            "statusLine",
+            {
+                "session_id": "s-auth",
+                "model": {"display_name": "Opus"},
+                "cost": {"total_cost_usd": 1.99},
+                "context_window": {"used_percentage": 40},
+            },
+            config=self.config,
+            store=self.store,
+        )
+        with mock.patch.dict(os.environ, {"CC_GOV_SESSION_HARD_CAP_USD": "6.00", "CC_GOV_SESSION_WARN_USD": "2.50"}):
+            code, _, _ = dispatch_event(
+                "PostToolUse",
+                {"session_id": "s-auth", "tool_name": "Read", "transcript_path": str(tp)},
+                config=self.config,
+                store=self.store,
+            )
+            self.assertEqual(code, 0)
+
+        # Once statusLine reports $6.05, PostToolUse trips the $6.00 cap
+        dispatch_event(
+            "statusLine",
+            {
+                "session_id": "s-auth",
+                "model": {"display_name": "Opus"},
+                "cost": {"total_cost_usd": 6.05},
+                "context_window": {"used_percentage": 45},
+            },
+            config=self.config,
+            store=self.store,
+        )
+        with mock.patch.dict(os.environ, {"CC_GOV_SESSION_HARD_CAP_USD": "6.00", "CC_GOV_SESSION_WARN_USD": "2.50"}):
+            code, _, stderr = dispatch_event(
+                "PostToolUse",
+                {"session_id": "s-auth", "tool_name": "Read", "transcript_path": str(tp)},
+                config=self.config,
+                store=self.store,
+            )
+            self.assertEqual(code, 2)
+            self.assertIn("$6.05", stderr)
 
     def test_retry_loop_circuit_breaker_and_reset(self) -> None:
         sid = "s-breaker"
@@ -610,11 +670,11 @@ class TestAnalytics(GovernorTestBase):
         stats = analyze_claude_transcripts(projects_dir, pricing, days=7)
 
         self.assertEqual(stats["sessions"], 1)
-        # Opus: 1M*15 + 0.1M*75 + 3M*1.5 = 15 + 7.5 + 4.5 = 27.0
-        self.assertAlmostEqual(stats["by_tier"]["opus"]["usd"], 27.0, places=4)
-        # Haiku: 0.5M*0.8 + 0.25M*4.0 + 0.5M*1.0 + 5M*0.08 = 0.4 + 1.0 + 0.5 + 0.4 = 2.3
-        self.assertAlmostEqual(stats["by_tier"]["haiku"]["usd"], 2.3, places=4)
-        self.assertAlmostEqual(stats["total_usd"], 29.3, places=4)
+        # Opus: 1M*5 + 0.1M*25 + 3M*0.5 = 5 + 2.5 + 1.5 = 9.0
+        self.assertAlmostEqual(stats["by_tier"]["opus"]["usd"], 9.0, places=4)
+        # Haiku: 0.5M*1.0 + 0.25M*5.0 + 0.5M*1.25 + 5M*0.1 = 0.5 + 1.25 + 0.625 + 0.5 = 2.875
+        self.assertAlmostEqual(stats["by_tier"]["haiku"]["usd"], 2.875, places=4)
+        self.assertAlmostEqual(stats["total_usd"], 11.875, places=4)
 
         # Cache hit rate: (3M + 5M) / (1M + 3M + 0.5M + 0.5M + 5M) = 8M / 10M = 80.0%
         self.assertAlmostEqual(stats["cache_hit_rate_pct"], 80.0, places=2)
@@ -747,6 +807,7 @@ class TestCliAndInstaller(GovernorTestBase):
         self.assertNotIn("CLAUDE_CODE_USE_BEDROCK", env)
         self.assertEqual(env["CLAUDE_CODE_EFFORT_LEVEL"], "medium")
         self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"], "1")
+        self.assertEqual(env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "65")
         self.assertIn("opusplan", cmd)
         self.assertIn("--settings", cmd)
         overlay_path = Path(cmd[cmd.index("--settings") + 1])
