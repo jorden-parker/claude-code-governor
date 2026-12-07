@@ -837,6 +837,17 @@ class TestCliAndInstaller(GovernorTestBase):
         self.assertEqual(merged["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "haiku")
         self.assertEqual(merged["env"]["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"], "1")
 
+    def test_has_governor_hooks_installed_detection(self) -> None:
+        settings_path = self.tmp / "settings.json"
+        self.assertFalse(self.cli.has_governor_hooks_installed(settings_path))
+
+        settings_path.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"command": "echo hi"}]}]}}), encoding="utf-8")
+        self.assertFalse(self.cli.has_governor_hooks_installed(settings_path))
+
+        merged, _ = self.cli.merge_settings({}, include_statusline=True)
+        settings_path.write_text(json.dumps(merged), encoding="utf-8")
+        self.assertTrue(self.cli.has_governor_hooks_installed(settings_path))
+
 
 if __name__ == "__main__":
     unittest.main()

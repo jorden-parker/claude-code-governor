@@ -21,6 +21,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -469,6 +470,89 @@ def cmd_plans(args: argparse.Namespace) -> int:
     return 0
 
 
+def has_governor_hooks_installed(settings_path: Path) -> bool:
+    if not settings_path.exists():
+        return False
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    hooks = data.get("hooks", {})
+    for entries in hooks.values():
+        if any(is_governor_entry(e) for e in entries):
+            return True
+    sl = data.get("statusLine", {})
+    return isinstance(sl, dict) and MARKER in str(sl.get("command", ""))
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    if not (ROOT / ".git").exists():
+        print(f"Error: {ROOT} is not a git repository.", file=sys.stderr)
+        return 1
+
+    before = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    print(f"==> Updating claude-code-governor in {ROOT}...")
+    pull = subprocess.run(
+        ["git", "-C", str(ROOT), "pull", "--ff-only"],
+        capture_output=True,
+        text=True,
+    )
+    if pull.returncode != 0:
+        print(pull.stderr or pull.stdout or "git pull failed.", file=sys.stderr)
+        return pull.returncode
+
+    after = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    ensure_executables()
+
+    if before and after and before != after:
+        print(f"Updated {before} -> {after}:")
+        log = subprocess.run(
+            ["git", "-C", str(ROOT), "log", "--oneline", f"{before}..{after}"],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if log:
+            for line in log.splitlines():
+                print(f"  {line}")
+    else:
+        print(f"Already up to date ({after}).")
+
+    # If hooks were previously installed in settings.json, refresh them non-destructively;
+    # otherwise keep zero-touch mode and refresh the cached overlay if present.
+    settings_path = Path(args.settings).expanduser()
+    config = load_config(Path(args.config))
+    if has_governor_hooks_installed(settings_path):
+        existing = json.loads(settings_path.read_text(encoding="utf-8"))
+        merged, skipped = merge_settings(
+            existing,
+            include_statusline=not args.no_statusline,
+            plans_directory=config.get("plans_directory"),
+            force_overwrite=False,
+        )
+        settings_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+        print(f"Refreshed governor hooks in {settings_path} (preserved workplace keys).")
+        if skipped:
+            print(f"Preserved existing keys: {', '.join(skipped)}")
+    else:
+        overlay_dir = Path(os.environ.get("CC_GOV_CACHE_DIR", str(Path.home() / ".cache" / "claude-code-governor")))
+        if (overlay_dir / "overlay-settings.json").exists():
+            write_overlay_settings(config, include_statusline=not args.no_statusline)
+            print("Refreshed runtime overlay-settings.json (zero-touch mode; ~/.claude/settings.json untouched).")
+
+    print("Update complete.")
+    return 0
+
+
 def cmd_init_repo(args: argparse.Namespace) -> int:
     target = Path(args.repo).expanduser().resolve()
     if not target.is_dir():
@@ -531,6 +615,10 @@ def main() -> int:
     p_plans.add_argument("--limit", type=int, default=10)
     p_plans.add_argument("--cwd", default=None)
 
+    p_upd = sub.add_parser("update", help="Pull latest changes and refresh governor hooks/overlay automatically")
+    p_upd.add_argument("--settings", default="~/.claude/settings.json")
+    p_upd.add_argument("--no-statusline", action="store_true")
+
     p_repo = sub.add_parser("init-repo", help="Copy .claudeignore template into a repository")
     p_repo.add_argument("repo")
     p_repo.add_argument("--force", action="store_true")
@@ -553,6 +641,8 @@ def main() -> int:
         return cmd_uninstall(args)
     if args.subcmd == "plans":
         return cmd_plans(args)
+    if args.subcmd == "update":
+        return cmd_update(args)
     if args.subcmd == "init-repo":
         return cmd_init_repo(args)
     return 1

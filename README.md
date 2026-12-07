@@ -87,6 +87,9 @@ cc-gov report --days 7
 # List plugins and subscribed hooks
 cc-gov plugins
 
+# Update claude-code-governor from anywhere (pulls latest + refreshes hooks/overlay)
+cc-gov update
+
 # Bypass all hooks for one session if needed
 CC_GOV_BYPASS=1 cc-gov launch
 
