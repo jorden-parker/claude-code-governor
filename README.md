@@ -28,28 +28,28 @@ Claude Code registers **one** lightweight dispatcher (`bin/cc-hook <EventName>`)
 
 ---
 
-## Zero-Config Setup (Never Overwrites Workplace Settings)
+## One-Command Install (Never Overwrites Workplace Settings)
 
 Because `bedrock.enabled` defaults to `"auto"`, `claude-code-governor` inherits whatever provider, AWS region, and Bedrock model IDs your machine already has configured—no Bedrock re-configuration required.
 
 ### Option A: Zero-Touch Overlay (Recommended for Work Machines)
-Don't edit `~/.claude/settings.json` at all. Just add `bin/` to your `PATH` and run `cc-gov launch`:
+Clones into `~/src/claude-code-governor`, adds `bin/` to your `PATH`, and leaves `~/.claude/settings.json` **completely untouched**:
 ```bash
-export PATH="$HOME/src/claude-code-governor/bin:$PATH"
+curl -fsSL https://raw.githubusercontent.com/jorden-parker/claude-code-governor/main/install.sh | bash
+```
+Then reload your shell and launch:
+```bash
+source ~/.zshrc
 cc-gov launch -P opusplan
 ```
-`cc-gov launch` passes an additive `--settings ~/.cache/claude-code-governor/overlay-settings.json` overlay to `claude`, layering the governor's hooks and `plansDirectory: "./plans"` on top of your workplace settings without touching `~/.claude/settings.json`. (Pass `--no-statusline` if your workplace already sets a custom statusLine.)
+`cc-gov launch` passes an additive `--settings ~/.cache/claude-code-governor/overlay-settings.json` overlay to `claude`, layering the governor's hooks and `plansDirectory: "./plans"` on top of your workplace settings. (Pass `--no-statusline` if your workplace already sets a custom statusLine.)
 
-### Option B: Strictly Additive Install (So Plain `claude` Uses It)
-`cc-gov install` appends governor hooks alongside existing hooks and **preserves** any existing `statusLine`, `plansDirectory`, `model`, or `env` keys your workplace already defined (pass `--force` only if you want to overwrite them):
+### Option B: Additive Install (So Plain `claude` Uses It Automatically)
+Same one-liner, plus merges governor hooks, `plansDirectory`, and `opusplan` into `~/.claude/settings.json` while **preserving** any existing workplace keys (creates a timestamped backup first):
 ```bash
-# Global (backs up ~/.claude/settings.json first)
-./bin/cc-gov install --apply-profile opusplan --dry-run
-./bin/cc-gov install --apply-profile opusplan
-
-# Or per-repo only (gitignored local overlay)
-./bin/cc-gov install --settings .claude/settings.local.json --apply-profile opusplan
+curl -fsSL https://raw.githubusercontent.com/jorden-parker/claude-code-governor/main/install.sh | bash -s -- --apply-profile opusplan
 ```
+*(Or per-repo only into gitignored `.claude/settings.local.json`: `cc-gov install --settings .claude/settings.local.json --apply-profile opusplan`)*
 
 ---
 
