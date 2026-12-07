@@ -443,8 +443,10 @@ def cmd_plugins(args: argparse.Namespace) -> int:
 def cmd_plans(args: argparse.Namespace) -> int:
     config = load_config(Path(args.config))
     cwd = Path(args.cwd or os.getcwd()).resolve()
-    rel_plans = config.get("plans_directory", "./plans")
-    candidates = [cwd / rel_plans, Path.home() / ".claude" / "plans"]
+    rel_plans = config.get("plans_directory")
+    candidates = [Path.home() / ".claude" / "plans"]
+    if rel_plans:
+        candidates.insert(0, cwd / rel_plans)
 
     found: list[tuple[float, Path]] = []
     seen: set[Path] = set()

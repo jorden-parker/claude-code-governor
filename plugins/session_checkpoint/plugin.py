@@ -75,7 +75,7 @@ class Plugin(GovernorPlugin):
         cwd = event.get("cwd") or os.getcwd()
         repo_key, branch = detect_repo_and_branch(cwd)
         cp = self.store.get_checkpoint(repo_key) or {"branch": branch}
-        latest_plan = find_latest_plan(cwd, self.full_config.get("plans_directory", "./plans"))
+        latest_plan = find_latest_plan(cwd, self.full_config.get("plans_directory") or "")
         if not (cp.get("goal") or cp.get("notes") or cp.get("files") or cp.get("last_test") or latest_plan):
             return None
         return HookResult(additional_context=format_checkpoint_brief(cp, latest_plan=latest_plan))

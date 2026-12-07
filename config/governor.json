@@ -9,7 +9,7 @@
     },
     "note": "'auto' inherits your machine's existing Bedrock/Anthropic/Vertex setup untouched. Set to true only if you want cc-gov to force CLAUDE_CODE_USE_BEDROCK=1."
   },
-  "plans_directory": "./plans",
+  "plans_directory": null,
   "autocompact_pct": 65,
   "default_profile": "opus-lean",
   "profiles": {

@@ -813,7 +813,7 @@ class TestCliAndInstaller(GovernorTestBase):
         overlay_path = Path(cmd[cmd.index("--settings") + 1])
         self.assertTrue(overlay_path.exists())
         overlay_data = json.loads(overlay_path.read_text(encoding="utf-8"))
-        self.assertEqual(overlay_data["plansDirectory"], "./plans")
+        self.assertNotIn("plansDirectory", overlay_data)
         self.assertIn("--max-budget-usd", cmd)
         idx = cmd.index("--max-budget-usd")
         self.assertEqual(cmd[idx + 1], "6.00")

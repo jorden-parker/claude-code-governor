@@ -42,7 +42,7 @@ Then reload your shell and launch:
 source ~/.zshrc
 cc-gov launch -P opusplan
 ```
-`cc-gov launch` passes an additive `--settings ~/.cache/claude-code-governor/overlay-settings.json` overlay to `claude`, layering the governor's hooks and `plansDirectory: "./plans"` on top of your workplace settings. (Pass `--no-statusline` if your workplace already sets a custom statusLine.)
+`cc-gov launch` passes an additive `--settings ~/.cache/claude-code-governor/overlay-settings.json` overlay to `claude`, layering the governor's hooks on top of your workplace settings without touching `~/.claude/settings.json`. (Pass `--no-statusline` if your workplace already sets a custom statusLine.)
 
 ### Option B: Additive Install (So Plain `claude` Uses It Automatically)
 Same one-liner, plus merges governor hooks, `plansDirectory`, and `opusplan` into `~/.claude/settings.json` while **preserving** any existing workplace keys (creates a timestamped backup first):
